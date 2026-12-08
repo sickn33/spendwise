@@ -1,6 +1,7 @@
+import Dexie from 'dexie';
 import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import {
-    initializeDatabase,
+    db, initializeDatabase,
     updateSettings
 } from './db/database';
 import { buildMerchantCacheFromHistory } from './services/classifier';
@@ -8,9 +9,10 @@ import { useLocalBackup } from './hooks/useLocalBackup';
 import { TransactionForm } from './components/TransactionForm';
 import { Plus, Wallet, Keyboard } from 'lucide-react';
 import './index.css';
-import { Sidebar } from './components/Sidebar';
+import { Sidebar, type Page } from './components/Sidebar';
+import { QuickAddRefreshProvider } from './components/QuickAddWidget';
 import { Dialog } from './components/Dialog';
-import { usePageRoute } from './hooks/usePageRoute';
+import { PAGES, PAGE_LABELS, usePageRoute } from './hooks/usePageRoute';
 import { createBackupSnapshot } from './services/backup';
 
 const Dashboard = lazy(() => import('./components/Dashboard').then(m => ({ default: m.Dashboard })));
@@ -22,6 +24,8 @@ const Reports = lazy(() => import('./components/Reports').then(m => ({ default: 
 const MonthComparison = lazy(() => import('./components/MonthComparison').then(m => ({ default: m.MonthComparison })));
 const Settings = lazy(() => import('./components/Settings').then(m => ({ default: m.Settings })));
 
+const SINGLE_KEY_PREFERENCE = 'spendwise-single-key-shortcuts';
+const SEARCH_SELECTOR = '#ledger-search-input, input[placeholder^="Search by description"]';
 
 function App() {
     const { currentPage, navigate: navigatePage, hrefFor } = usePageRoute();
@@ -31,6 +35,8 @@ function App() {
     const [initError, setInitError] = useState<string | null>(null);
     const [theme, setTheme] = useState<'dark' | 'light'>('dark');
     const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
+    const [singleKeyShortcuts, setSingleKeyShortcuts] = useState(() => localStorage.getItem(SINGLE_KEY_PREFERENCE) === 'true');
+    const [searchFocusRequested, setSearchFocusRequested] = useState(false);
     const [announcement, setAnnouncement] = useState('');
 
     const localBackup = useLocalBackup();
@@ -41,7 +47,6 @@ function App() {
         setInitError(null);
         try {
             await initializeDatabase();
-            await buildMerchantCacheFromHistory();
         } catch (error) {
             console.error('Error initializing database:', error);
             setInitError('SpendWise could not open its local database.');
@@ -64,24 +69,31 @@ function App() {
         }
     }, [initializeApp]);
 
-    function handleTransactionSaved() {
-        setShowTransactionForm(false);
-        setRefreshTrigger(prev => prev + 1);
-    }
+    const closeTransactionForm = useCallback(() => setShowTransactionForm(false), []);
+    const onAddTransaction = useCallback(() => setShowTransactionForm(true), []);
+    const triggerRefresh = useCallback(() => setRefreshTrigger(previous => previous + 1), []);
+    const navigate = useCallback((page: Page) => {
+        setSearchFocusRequested(false);
+        navigatePage(page);
+    }, [navigatePage]);
 
-    // Auto-backup trigger
     useEffect(() => {
-        if (fileHandle && permissionStatus === 'granted') {
-            const performBackup = async () => {
-                try {
-                    await saveToBackup(await createBackupSnapshot());
-                } catch (err) {
-                    console.error('Auto-backup failed:', err);
-                }
-            };
-            performBackup();
-        }
-    }, [refreshTrigger, fileHandle, permissionStatus, saveToBackup]);
+        if (loading || initError) return;
+        // Observe committed writes from every data manager through the shared database.
+        const databasePrefix = `idb://${db.name}/`;
+        const handleMutation = (parts: Record<string, unknown>) => {
+            if (Object.keys(parts).some(key => key.startsWith(databasePrefix) && !key.startsWith(`${databasePrefix}fileHandles/`))) {
+                triggerRefresh();
+            }
+        };
+        Dexie.on('storagemutated', handleMutation);
+        return () => Dexie.on('storagemutated').unsubscribe(handleMutation);
+    }, [loading, initError, triggerRefresh]);
+
+    useEffect(() => {
+        if (loading || initError || !fileHandle || permissionStatus !== 'granted') return;
+        void saveToBackup(() => createBackupSnapshot());
+    }, [loading, initError, refreshTrigger, fileHandle, permissionStatus, saveToBackup]);
 
     function handleThemeToggle() {
         const newTheme = theme === 'dark' ? 'light' : 'dark';
@@ -100,8 +112,7 @@ function App() {
         setTheme(restoredTheme);
         localStorage.setItem('spendwise-theme', restoredTheme);
         document.documentElement.setAttribute('data-theme', restoredTheme);
-        setRefreshTrigger(previous => previous + 1);
-        void buildMerchantCacheFromHistory();
+        void buildMerchantCacheFromHistory().catch(error => console.error('Could not reload merchant history:', error));
     }
 
     // Screen reader announcement helper
@@ -110,61 +121,69 @@ function App() {
         setTimeout(() => setAnnouncement(''), 1000);
     }, []);
 
-    // Keyboard shortcuts
     useEffect(() => {
+        if (loading || initError) return;
         function handleKeyDown(e: KeyboardEvent) {
-            // Don't trigger shortcuts when typing in inputs
-            const target = e.target as HTMLElement;
-            if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
-            if (e.ctrlKey || e.metaKey || e.altKey) return;
-            if (document.querySelector('dialog[open]')) return;
+            if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.repeat) return;
+            const target = e.target;
+            if (target instanceof HTMLElement) {
+                const editable = target.closest('[contenteditable]');
+                if (target.closest('input, textarea, select') || target.isContentEditable
+                    || (editable && editable.getAttribute('contenteditable')?.toLowerCase() !== 'false')) return;
+            }
 
-            switch (e.key.toLowerCase()) {
-                case 'n':
+            const key = e.key.toLowerCase();
+            const singleKey = singleKeyShortcuts && !e.altKey;
+            const modifier = e.altKey && !e.shiftKey;
+            const openDialog = document.querySelector('dialog[open]');
+            if (singleKey && key === '?' && (!openDialog || openDialog.getAttribute('aria-labelledby') === 'shortcuts-title')) {
+                e.preventDefault();
+                setShowShortcutsHelp(previous => !previous);
+                return;
+            }
+            if (openDialog) return;
+
+            if ((modifier && (key === 'n' || e.code === 'KeyN')) || (singleKey && key === 'n')) {
+                e.preventDefault();
+                onAddTransaction();
+            } else if ((modifier && (key === '/' || e.code === 'Slash')) || (singleKey && key === '/')) {
+                e.preventDefault();
+                setSearchFocusRequested(true);
+                if (currentPage !== 'transactions') navigatePage('transactions');
+            } else if (modifier) {
+                const digit = /^[1-8]$/.test(key) ? key : /^Digit[1-8]$/.test(e.code) ? e.code.slice(-1) : '';
+                const page = PAGES[Number(digit) - 1];
+                if (page) {
                     e.preventDefault();
-                    setShowTransactionForm(true);
-                    announce('New transaction dialog opened');
-                    break;
-                case 'd':
-                    e.preventDefault();
-                    navigatePage('dashboard');
-                    announce('Dashboard');
-                    break;
-                case 't':
-                    e.preventDefault();
-                    navigatePage('transactions');
-                    announce('Transactions');
-                    break;
-                case 'b':
-                    e.preventDefault();
-                    navigatePage('budgets');
-                    announce('Budget');
-                    break;
-                case 'c':
-                    e.preventDefault();
-                    navigatePage('comparison');
-                    announce('Monthly comparison');
-                    break;
-                case 'r':
-                    e.preventDefault();
-                    navigatePage('reports');
-                    announce('Reports');
-                    break;
-                case 's':
-                    e.preventDefault();
-                    navigatePage('settings');
-                    announce('Settings');
-                    break;
-                case '?':
-                    e.preventDefault();
-                    setShowShortcutsHelp(prev => !prev);
-                    break;
+                    navigate(page);
+                }
             }
         }
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [announce, navigatePage]);
+    }, [currentPage, initError, loading, navigate, navigatePage, onAddTransaction, singleKeyShortcuts]);
+
+    useEffect(() => {
+        if (!searchFocusRequested) return;
+        const main = document.getElementById('main-content');
+        if (currentPage !== 'transactions' || !main) return;
+
+        function focusSearch() {
+            const search = main?.querySelector<HTMLInputElement>(SEARCH_SELECTOR);
+            if (!search) return false;
+            if (!document.querySelector('dialog[open]')) search.focus();
+            setSearchFocusRequested(false);
+            return true;
+        }
+
+        if (focusSearch()) return;
+        const observer = new MutationObserver(() => {
+            if (focusSearch()) observer.disconnect();
+        });
+        observer.observe(main, { childList: true, subtree: true });
+        return () => observer.disconnect();
+    }, [currentPage, searchFocusRequested]);
 
     if (loading) {
         return (
@@ -193,8 +212,10 @@ function App() {
     }
 
     const pageFallback = (
-        <div className="loading">
-            <div className="spinner"></div>
+        <div className="page-skeleton" role="status">
+            <span className="sr-only">Loading page…</span>
+            <div className="skeleton skeleton-heading" aria-hidden="true" />
+            <div className="skeleton skeleton-panel" aria-hidden="true" />
         </div>
     );
 
@@ -202,29 +223,28 @@ function App() {
         const page = (() => {
             switch (currentPage) {
                 case 'dashboard':
-                    return <Dashboard onAddTransaction={() => setShowTransactionForm(true)} refreshTrigger={refreshTrigger} />;
+                    return <Dashboard onAddTransaction={onAddTransaction} refreshTrigger={refreshTrigger} />;
                 case 'transactions':
                     return <TransactionList refreshTrigger={refreshTrigger} />;
                 case 'categories':
                     return <CategoryManager />;
                 case 'budgets':
-                    return <BudgetManager />;
+                    return <BudgetManager refreshKey={refreshTrigger} />;
                 case 'savings':
                     return <SavingsGoals />;
                 case 'reports':
-                    return <Reports />;
+                    return <Reports refreshKey={refreshTrigger} />;
                 case 'comparison':
-                    return <MonthComparison />;
+                    return <MonthComparison refreshKey={refreshTrigger} />;
                 case 'settings':
                     return (
                         <Settings
-                            onTransactionsImported={() => setRefreshTrigger(prev => prev + 1)}
                             onBackupRestored={handleBackupRestored}
                             backupController={localBackup}
                         />
                     );
                 default:
-                    return <Dashboard onAddTransaction={() => setShowTransactionForm(true)} refreshTrigger={refreshTrigger} />;
+                    return <Dashboard onAddTransaction={onAddTransaction} refreshTrigger={refreshTrigger} />;
             }
         })();
         return <Suspense fallback={pageFallback}>{page}</Suspense>;
@@ -248,14 +268,16 @@ function App() {
             </div>
 
             {/* Sidebar */}
-            <Sidebar 
-                currentPage={currentPage} 
-                onNavigate={navigatePage}
-                hrefFor={hrefFor}
-                theme={theme} 
-                onThemeToggle={handleThemeToggle} 
-                onTransactionAdded={() => setRefreshTrigger(prev => prev + 1)}
-            />
+            <QuickAddRefreshProvider refreshKey={refreshTrigger}>
+                <Sidebar
+                    currentPage={currentPage}
+                    onNavigate={navigate}
+                    hrefFor={hrefFor}
+                    theme={theme}
+                    onThemeToggle={handleThemeToggle}
+                    onShowShortcuts={() => setShowShortcutsHelp(true)}
+                />
+            </QuickAddRefreshProvider>
 
             {/* Main Content */}
             <main id="main-content" className="main-content" tabIndex={-1}>
@@ -265,7 +287,8 @@ function App() {
             {/* FAB - Add Transaction */}
             <button
                 className="fab"
-                onClick={() => setShowTransactionForm(true)}
+                onClick={onAddTransaction}
+                aria-keyshortcuts={singleKeyShortcuts ? 'Alt+N N' : 'Alt+N'}
                 aria-label="Add transaction"
             >
                 <Plus size={24} />
@@ -275,56 +298,51 @@ function App() {
             {/* Transaction Form Modal */}
             {showTransactionForm && (
                 <TransactionForm
-                    onClose={() => setShowTransactionForm(false)}
-                    onSave={handleTransactionSaved}
+                    onClose={closeTransactionForm}
                 />
             )}
 
             {/* Keyboard Shortcuts Help */}
             {showShortcutsHelp && (
                 <Dialog titleId="shortcuts-title" onClose={() => setShowShortcutsHelp(false)} className="shortcuts-help">
-                    <div className="shortcuts-help-title" id="shortcuts-title">
-                        <Keyboard size={18} />
-                        Keyboard shortcuts
+                    <div className="shortcuts-help-title">
+                        <Keyboard size={18} aria-hidden="true" />
+                        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
                         <button className="btn btn-ghost btn-icon" onClick={() => setShowShortcutsHelp(false)} aria-label="Close shortcuts">×</button>
                     </div>
                     <div className="shortcuts-list">
                         <div className="shortcut-item">
                             <span>New transaction</span>
-                            <span className="shortcut-key">N</span>
+                            <kbd className="shortcut-key">Alt+N{singleKeyShortcuts && ' / N'}</kbd>
                         </div>
                         <div className="shortcut-item">
-                            <span>Dashboard</span>
-                            <span className="shortcut-key">D</span>
+                            <span>Focus transaction search</span>
+                            <kbd className="shortcut-key">Alt+/{singleKeyShortcuts && ' or /'}</kbd>
                         </div>
-                        <div className="shortcut-item">
-                            <span>Transactions</span>
-                            <span className="shortcut-key">T</span>
-                        </div>
-                        <div className="shortcut-item">
-                            <span>Budget</span>
-                            <span className="shortcut-key">B</span>
-                        </div>
-                        <div className="shortcut-item">
-                            <span>Comparison</span>
-                            <span className="shortcut-key">C</span>
-                        </div>
-                        <div className="shortcut-item">
-                            <span>Reports</span>
-                            <span className="shortcut-key">R</span>
-                        </div>
-                        <div className="shortcut-item">
-                            <span>Settings</span>
-                            <span className="shortcut-key">S</span>
-                        </div>
+                        {PAGES.map((page, index) => (
+                            <div className="shortcut-item" key={page}>
+                                <span>{PAGE_LABELS[page]}</span>
+                                <kbd className="shortcut-key">Alt+{index + 1}</kbd>
+                            </div>
+                        ))}
+                        {singleKeyShortcuts && (
+                            <div className="shortcut-item">
+                                <span>Show or hide help</span>
+                                <kbd className="shortcut-key">?</kbd>
+                            </div>
+                        )}
                         <div className="shortcut-item">
                             <span>Close / Cancel</span>
-                            <span className="shortcut-key">ESC</span>
+                            <kbd className="shortcut-key">Esc</kbd>
                         </div>
-                        <div className="shortcut-item">
-                            <span>Show/hide help</span>
-                            <span className="shortcut-key">?</span>
-                        </div>
+                        <label className="shortcut-item">
+                            <span>Enable single-key shortcuts (N, /, ?)</span>
+                            <input type="checkbox" checked={singleKeyShortcuts} onChange={event => {
+                                const enabled = event.target.checked;
+                                localStorage.setItem(SINGLE_KEY_PREFERENCE, String(enabled));
+                                setSingleKeyShortcuts(enabled);
+                            }} />
+                        </label>
                     </div>
                 </Dialog>
             )}

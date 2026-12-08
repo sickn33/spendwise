@@ -35,6 +35,17 @@ describe('Dialog', () => {
     expect(trigger).toHaveFocus();
   });
 
+  it('prefers the designated initial field over earlier controls', () => {
+    render(
+      <Dialog titleId="focus-test-title" onClose={() => {}}>
+        <h2 id="focus-test-title">Focus test</h2>
+        <button>Close</button>
+        <input aria-label="Preset name" data-autofocus />
+      </Dialog>
+    );
+    expect(screen.getByRole('textbox', { name: 'Preset name' })).toHaveFocus();
+  });
+
   it('blocks Escape and backdrop dismissal while busy', () => {
     const onClose = vi.fn();
     render(<Harness busy onClose={onClose} />);

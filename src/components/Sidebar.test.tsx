@@ -68,7 +68,7 @@ describe('Sidebar Component', () => {
             />
         );
         expect(screen.getByText('SPENDWISE')).toBeInTheDocument();
-        expect(screen.getByText('v1.0.1')).toBeInTheDocument();
+        expect(screen.getByText('v1.1.0')).toBeInTheDocument();
         expect(screen.getByText('STABLE')).toBeInTheDocument();
     });
 
@@ -95,6 +95,25 @@ describe('Sidebar Component', () => {
         expect(link).toHaveAttribute('href', '/spendwise/?page=reports');
         fireEvent.click(link, { ctrlKey: true });
         expect(handleNavigate).not.toHaveBeenCalled();
+    });
+
+    it('discloses the mobile utilities and restores More focus on Escape', () => {
+        const onShowShortcuts = vi.fn();
+        render(<Sidebar currentPage="dashboard" onNavigate={vi.fn()} theme="light" onThemeToggle={vi.fn()} onShowShortcuts={onShowShortcuts} />);
+        const more = screen.getByRole('button', { name: 'More' });
+        const utilities = document.getElementById(more.getAttribute('aria-controls')!);
+        expect(more).toHaveAttribute('aria-expanded', 'false');
+        fireEvent.click(more);
+        expect(more).toHaveAttribute('aria-expanded', 'true');
+        expect(utilities).toHaveClass('is-open');
+        expect(utilities).toContainElement(screen.getByTestId('quick-add-mock'));
+        const help = screen.getByRole('button', { name: 'Keyboard shortcuts' });
+        expect(utilities).toContainElement(help);
+        fireEvent.click(help);
+        expect(onShowShortcuts).toHaveBeenCalledOnce();
+        fireEvent.keyDown(help, { key: 'Escape' });
+        expect(more).toHaveAttribute('aria-expanded', 'false');
+        expect(more).toHaveFocus();
     });
 
     it('calls onThemeToggle when theme switch is clicked', () => {

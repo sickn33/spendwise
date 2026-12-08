@@ -1,15 +1,9 @@
 // Test suite for analytics service
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { getLedgerVersion, getOrLoad, invalidateQueryCache } from './queryCache';
 
 // Mock the database module
 vi.mock('../db/database', () => ({
-  db: {
-    transactions: {
-      where: vi.fn().mockReturnThis(),
-      between: vi.fn().mockReturnThis(),
-      toArray: vi.fn().mockResolvedValue([])
-    }
-  },
   getCategories: vi.fn().mockResolvedValue([]),
   getTransactions: vi.fn().mockResolvedValue([])
 }));
@@ -20,14 +14,24 @@ import {
   getCategoryBreakdown,
   getTopExpenses,
   getDailyAverageSpending,
+  getDashboardBundle,
+  getReportsBundle,
+  getCategorySpendMap,
   generateReportData
 } from './analytics';
 import { getCategories, getTransactions } from '../db/database';
 
 describe('Analytics Service', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 0, 15, 12));
+    invalidateQueryCache();
+    vi.mocked(getCategories).mockResolvedValue([]);
+    vi.mocked(getTransactions).mockResolvedValue([]);
   });
+
+  afterEach(() => vi.useRealTimers());
 
   describe('getMonthlyStats', () => {
     it('should return correct stats for a month with no transactions', async () => {
@@ -252,5 +256,119 @@ describe('Analytics Service', () => {
       expect(report.categoryBreakdown).toHaveLength(1);
       expect(report.categoryBreakdown[0]).toMatchObject({ amount: 100, percentage: 100, transactionCount: 1 });
     });
+  });
+  it('deduplicates overlapping dashboard reads and computes trends and amounts in cents', async () => {
+    vi.mocked(getTransactions).mockResolvedValue([
+      { id: 1, amount: -0.1, categoryId: 2, date: new Date(2026, 0, 10) },
+      { id: 2, amount: -0.2, categoryId: 2, date: new Date(2026, 0, 10) },
+      { id: 3, amount: 0.4, categoryId: 1, date: new Date(2026, 0, 10) },
+      { id: 4, amount: -0.5, categoryId: 2, date: new Date(2025, 11, 12) }
+    ]);
+    const [dashboard, matching] = await Promise.all([getDashboardBundle(2026, 1), getDashboardBundle(2026, 1)]);
+    expect(dashboard).toBe(matching);
+    expect(getTransactions).toHaveBeenCalledTimes(1);
+    expect(dashboard.summary).toMatchObject({ totalIncome: 0.4, totalExpenses: 0.3, categoryBreakdown: { 2: 0.3 } });
+    expect(dashboard.previousStats.totalExpenses).toBe(0.5);
+    expect(dashboard.dailyTrend).toEqual([{ date: '2026-01-10', value: 0.3 }]);
+    expect(dashboard.monthlyTrend.slice(-2)).toEqual([
+      { date: '2025-12', value: 0.5 }, { date: '2026-01', value: 0.3 }
+    ]);
+  });
+
+  it('merges overlapping report history and selected ranges without double-counting', async () => {
+    vi.mocked(getTransactions).mockResolvedValue([
+      { id: 1, amount: -0.1, categoryId: 2, date: new Date(2026, 0, 10) },
+      { id: 2, amount: -0.2, categoryId: 2, date: new Date(2026, 0, 11) },
+      { id: 3, amount: 0.4, categoryId: 1, date: new Date(2026, 0, 11) },
+      { id: 4, amount: -0.5, categoryId: 2, date: new Date(2025, 11, 12) }
+    ]);
+    const start = new Date(2026, 0, 1);
+    const end = new Date(2026, 0, 31);
+    const report = await getReportsBundle(start, end);
+    expect(getTransactions).toHaveBeenCalledTimes(1);
+    expect(report.netChange).toBe(0.1);
+    expect(report.categoryBreakdown[0]).toMatchObject({ amount: 0.3, percentage: 100, transactionCount: 2 });
+    expect(report.dailyTrend.map(day => day.value)).toEqual([0.1, 0.2]);
+    expect(report.monthlyTrend.slice(-2).map(month => month.value)).toEqual([0.5, 0.3]);
+    expect(await getCategorySpendMap(start, end)).toEqual(new Map([[2, 0.3]]));
+  });
+
+});
+
+
+describe('query cache and indexed transaction reads', () => {
+  afterEach(() => invalidateQueryCache());
+
+  it('does not repopulate invalidated entries from in-flight requests and retries failures', async () => {
+    let finish!: (value: string) => void;
+    const stale = getOrLoad('stale:query', () => new Promise(resolve => { finish = resolve; }));
+    await Promise.resolve();
+    invalidateQueryCache('stale:');
+    const fresh = await getOrLoad('stale:query', async () => 'fresh');
+    finish('stale');
+    expect(await stale).toBe('stale');
+    expect(await getOrLoad('stale:query', async () => 'unexpected')).toBe(fresh);
+    await expect(getOrLoad('failure', async () => { throw new Error('failed'); })).rejects.toThrow('failed');
+    expect(await getOrLoad('failure', async () => 'retry')).toBe('retry');
+  });
+
+  it('evicts the oldest completed queries when the cache fills', async () => {
+    const loader = vi.fn(async () => 1);
+    await getOrLoad('old', loader);
+    for (let index = 0; index < 64; index++) {
+      await getOrLoad(`other:${index}`, async () => index);
+    }
+    await getOrLoad('old', loader);
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses stable indexed pages and invalidates only committed changes', async () => {
+    const {
+      db, addCategory, bulkAddTransactions, bulkDeleteTransactions,
+      bulkUpdateTransactionCategory, getTransactions, getTransactionsPage
+    } = await vi.importActual<typeof import('../db/database')>('../db/database');
+    const date = new Date(2026, 0, 15);
+    const range = { dateFrom: date, dateTo: date };
+    const transaction = {
+      date, description: 'Groceries', details: '', currency: 'EUR', isRecurring: false,
+      tags: ['weekly'], account: 'Test ledger', isContabilized: true
+    };
+    try {
+      const categoryId = await addCategory({ name: 'Food', icon: '', color: '', keywords: [], isDefault: false, isIncome: false });
+      const version = getLedgerVersion();
+      await getOrLoad('ledger:cache', async () => 'before');
+      await bulkAddTransactions([
+        { ...transaction, amount: -0.1, categoryId },
+        { ...transaction, amount: -0.2, categoryId },
+        { ...transaction, amount: 0.4, categoryId: categoryId + 1 },
+        { ...transaction, date: new Date(2026, 0, 16), amount: -9, categoryId }
+      ]);
+
+      expect(getLedgerVersion()).toBeGreaterThan(version);
+      expect(await getOrLoad('ledger:cache', async () => 'after')).toBe('after');
+      const [newest, oldest] = await getTransactions({ ...range, categoryId });
+      expect((await getTransactions({ ...range, categoryId, limit: 1 })).map(row => row.id)).toEqual([newest.id]);
+      const first = await getTransactionsPage({ ...range, categoryId, search: 'food', pageSize: 1 });
+      const second = await getTransactionsPage({ ...range, categoryId, page: 1, pageSize: 1 });
+      expect(first).toMatchObject({ items: [{ id: newest.id }], totalCount: 2, totalIncome: 0, totalExpenses: 0.3, net: -0.3 });
+      expect(second.items.map(row => row.id)).toEqual([oldest.id]);
+      const income = await getTransactionsPage({ ...range, type: 'income', minAmount: 0.3, sort: 'amount-desc' });
+      expect(income).toMatchObject({ totalCount: 1, totalIncome: 0.4, totalExpenses: 0, net: 0.4 });
+
+      await bulkUpdateTransactionCategory([oldest.id!], categoryId + 1);
+      expect((await getTransactionsPage({ ...range, categoryId })).totalCount).toBe(1);
+
+      const beforeRollback = getLedgerVersion();
+      await expect(db.transaction('rw', db.transactions, async () => {
+        await db.transactions.clear();
+        throw new Error('rollback');
+      })).rejects.toThrow('rollback');
+      expect(getLedgerVersion()).toBe(beforeRollback);
+
+      await bulkDeleteTransactions([oldest.id!, newest.id!]);
+      expect((await getTransactionsPage({ ...range })).totalCount).toBe(1);
+    } finally {
+      await db.delete();
+    }
   });
 });

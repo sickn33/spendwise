@@ -35,15 +35,19 @@ export function Dialog({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const focusTarget = initialFocusRef?.current
-      ?? dialog.querySelector<HTMLElement>('[data-autofocus], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])');
+      ?? dialog.querySelector<HTMLElement>('[data-autofocus]:not([disabled])')
+      ?? dialog.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])');
     focusTarget?.focus();
 
     return () => {
       document.body.style.overflow = previousOverflow;
       if (dialog.open) dialog.close();
       const restoreFocus = () => {
+        if (dialog.open) return;
         if (returnTarget?.isConnected) returnTarget.focus();
-        else document.getElementById('main-content')?.focus();
+        if (document.activeElement !== returnTarget && !document.querySelector('dialog[open]')) {
+          document.getElementById('main-content')?.focus();
+        }
       };
       restoreFocus();
       // Chromium can perform its native dialog focus restoration after close().

@@ -3,6 +3,8 @@ import { getCategories, addCategory, updateCategory, deleteCategory } from '../d
 import type { Category } from '../types';
 import { Plus, Edit2, Trash2, X, Save } from 'lucide-react';
 import { Dialog } from './Dialog';
+import { ConfirmDialog } from './ConfirmDialog';
+import { invalidateClassifierCache } from '../services/classifier';
 
 const EMOJI_OPTIONS = ['🛒', '🍕', '🚕', '✈️', '⛽', '🏠', '💊', '💅', '👕', '🎮', '🎭', '📚', '💻', '📱', '🎁', '❤️', '💰', '💸', '📈', '📉', '📦', '🔄', '💡', '🔥', '🚌', '🏋️', '🤝', '🚬'];
 
@@ -17,7 +19,9 @@ export const CategoryManager = memo(function CategoryManager() {
     const [loading, setLoading] = useState(true);
     const [editingCategory, setEditingCategory] = useState<Category | null>(null);
     const [showAddForm, setShowAddForm] = useState(false);
-    const [deleteConfirm, setDeleteConfirm] = useState<number | null>(null);
+    const [deleteTarget, setDeleteTarget] = useState<Category | null>(null);
+    const [deleting, setDeleting] = useState(false);
+    const [deleteError, setDeleteError] = useState('');
 
     // Form state
     const [formName, setFormName] = useState('');
@@ -104,6 +108,7 @@ export const CategoryManager = memo(function CategoryManager() {
                 });
             }
 
+            invalidateClassifierCache();
             setShowAddForm(false);
             resetForm();
             setEditingCategory(null);
@@ -116,14 +121,25 @@ export const CategoryManager = memo(function CategoryManager() {
         }
     }
 
-    async function handleDelete(id: number) {
+    async function confirmDelete() {
+        if (deleteTarget?.id === undefined) return;
+        setDeleting(true);
         try {
-            await deleteCategory(id);
-            setDeleteConfirm(null);
+            await deleteCategory(deleteTarget.id);
+            invalidateClassifierCache();
             loadCategories();
-        } catch (err: unknown) {
-            setError(err instanceof Error ? err.message : 'Error during deletion');
+        } catch (err) {
+            const message = err instanceof Error ? err.message : 'Error during deletion';
+            setDeleteError(`${deleteTarget.name}: ${message}`);
+        } finally {
+            setDeleteTarget(null);
+            setDeleting(false);
         }
+    }
+
+    function requestDelete(category: Category) {
+        setDeleteError('');
+        setDeleteTarget(category);
     }
 
     const expenseCategories = categories.filter(c => !c.isIncome);
@@ -154,6 +170,8 @@ export const CategoryManager = memo(function CategoryManager() {
                     NEW CATEGORY
                 </button>
             </div>
+
+            {deleteError && <p role="alert" className="text-sm text-danger">{deleteError}</p>}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-xl">
                 {/* Expense Categories */}
@@ -195,24 +213,15 @@ export const CategoryManager = memo(function CategoryManager() {
                                     >
                                         <Edit2 size={14} />
                                     </button>
-                                    {!cat.isDefault && (
-                                        deleteConfirm === cat.id ? (
-                                            <button
-                                                className="p-1.5 bg-danger text-white transition-colors"
-                                                onClick={() => handleDelete(cat.id!)}
-                                                title="Confirm"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
-                                        ) : (
-                                            <button
-                                                className="p-1.5 hover:bg-danger/10 text-muted hover:text-danger transition-colors"
-                                                onClick={() => setDeleteConfirm(cat.id!)}
-                                                title="Delete"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
-                                        )
+                                    {!cat.isDefault && cat.id !== undefined && (
+                                        <button
+                                            className="p-1.5 hover:bg-danger/10 text-muted hover:text-danger transition-colors"
+                                            onClick={() => requestDelete(cat)}
+                                            title="Delete"
+                                            aria-label={`Delete ${cat.name}`}
+                                        >
+                                            <Trash2 size={14} />
+                                        </button>
                                     )}
                                 </div>
                             </div>
@@ -259,24 +268,15 @@ export const CategoryManager = memo(function CategoryManager() {
                                     >
                                         <Edit2 size={14} />
                                     </button>
-                                    {!cat.isDefault && (
-                                        deleteConfirm === cat.id ? (
-                                            <button
-                                                className="p-1.5 bg-danger text-white transition-colors"
-                                                onClick={() => handleDelete(cat.id!)}
-                                                title="Confirm"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
-                                        ) : (
-                                            <button
-                                                className="p-1.5 hover:bg-danger/10 text-muted hover:text-danger transition-colors"
-                                                onClick={() => setDeleteConfirm(cat.id!)}
-                                                title="Delete"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
-                                        )
+                                    {!cat.isDefault && cat.id !== undefined && (
+                                        <button
+                                            className="p-1.5 hover:bg-danger/10 text-muted hover:text-danger transition-colors"
+                                            onClick={() => requestDelete(cat)}
+                                            title="Delete"
+                                            aria-label={`Delete ${cat.name}`}
+                                        >
+                                            <Trash2 size={14} />
+                                        </button>
                                     )}
                                 </div>
                             </div>
@@ -284,6 +284,17 @@ export const CategoryManager = memo(function CategoryManager() {
                     </div>
                 </div>
             </div>
+
+            <ConfirmDialog
+                open={deleteTarget !== null}
+                title="Delete category?"
+                description={`Delete “${deleteTarget?.name}”?`}
+                confirmLabel="Delete category"
+                onCancel={() => setDeleteTarget(null)}
+                onConfirm={() => void confirmDelete()}
+                busy={deleting}
+                danger
+            />
 
             {/* Add/Edit Modal */}
             {showAddForm && (

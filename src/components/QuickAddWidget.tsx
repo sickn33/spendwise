@@ -1,16 +1,23 @@
-import { useState, useEffect, useCallback, memo, useRef } from 'react';
+import { useState, useEffect, useCallback, memo, useRef, createContext, useContext, type ReactNode } from 'react';
 import { getQuickAddPresets, addTransaction, getCategories, addQuickAddPreset, deleteQuickAddPreset, initializeQuickAddPresets } from '../db/database';
 import type { QuickAddPreset, Category } from '../types';
 import { Plus, X, Settings, Check, Trash2, ArrowRight, ChevronRight } from 'lucide-react';
 import { Dialog } from './Dialog';
 import { ConfirmDialog } from './ConfirmDialog';
 
+const QuickAddRefreshContext = createContext(0);
+
+export function QuickAddRefreshProvider({ refreshKey, children }: { refreshKey: number; children: ReactNode }) {
+    return <QuickAddRefreshContext.Provider value={refreshKey}>{children}</QuickAddRefreshContext.Provider>;
+}
+
 interface QuickAddWidgetProps {
-    onTransactionAdded: () => void;
+    onTransactionAdded?: () => void;
     variant?: 'floating' | 'sidebar';
 }
 
 export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded, variant = 'floating' }: QuickAddWidgetProps) {
+    const refreshKey = useContext(QuickAddRefreshContext);
     const [presets, setPresets] = useState<QuickAddPreset[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [isExpanded, setIsExpanded] = useState(false); // Used for FAB in floating variant
@@ -18,38 +25,52 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
     const [isEditing, setIsEditing] = useState(false);
     const [addingSuccess, setAddingSuccess] = useState<number | null>(null);
     const [addingPresetId, setAddingPresetId] = useState<number | null>(null);
+    const [feedback, setFeedback] = useState({ message: '', error: false });
+    const [presetSaveError, setPresetSaveError] = useState('');
+    const [savingPreset, setSavingPreset] = useState(false);
     const [showAddNew, setShowAddNew] = useState(false);
     const [deletePresetId, setDeletePresetId] = useState<number | null>(null);
     const [deletingPreset, setDeletingPreset] = useState(false);
     const [newPreset, setNewPreset] = useState({ name: '', amount: '', categoryId: 0, icon: '💰' });
     const successTimerRef = useRef<number | null>(null);
     const mountedRef = useRef(true);
+    const initialization = useRef<Promise<void> | null>(null);
+    const requestSequence = useRef(0);
 
     const loadData = useCallback(async () => {
-        await initializeQuickAddPresets();
+        const requestId = ++requestSequence.current;
+        await initialization.current;
         const [p, c] = await Promise.all([
             getQuickAddPresets(),
             getCategories()
         ]);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || requestId !== requestSequence.current) return;
         setPresets(p);
         setCategories(c);
     }, []);
 
     useEffect(() => {
         mountedRef.current = true;
-        void Promise.resolve().then(loadData);
+        initialization.current ??= initializeQuickAddPresets();
         return () => {
             mountedRef.current = false;
             if (successTimerRef.current !== null) {
                 window.clearTimeout(successTimerRef.current);
             }
         };
-    }, [loadData]);
+    }, []);
+
+    useEffect(() => {
+        void loadData().catch(error => {
+            console.error('Error loading Quick Add presets:', error);
+            if (mountedRef.current) setFeedback({ message: 'Quick Add presets could not be loaded.', error: true });
+        });
+    }, [loadData, refreshKey]);
 
     async function handleQuickAdd(preset: QuickAddPreset) {
         if (isEditing || addingPresetId !== null) return;
 
+        setFeedback({ message: '', error: false });
         try {
             setAddingPresetId(preset.id!);
             await addTransaction({
@@ -65,8 +86,10 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
                 isContabilized: true
             });
 
+            onTransactionAdded?.();
+            if (!mountedRef.current) return;
             setAddingSuccess(preset.id!);
-            onTransactionAdded();
+            setFeedback({ message: `Added ${preset.name} expense, ${preset.amount.toFixed(2)} euros.`, error: false });
             if (successTimerRef.current !== null) {
                 window.clearTimeout(successTimerRef.current);
             }
@@ -76,6 +99,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
             }, 1000);
         } catch (error) {
             console.error('Error adding transaction:', error);
+            if (mountedRef.current) setFeedback({ message: `Could not add ${preset.name} expense. Try again.`, error: true });
         } finally {
             if (mountedRef.current) setAddingPresetId(null);
         }
@@ -85,16 +109,25 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
         const amount = Number(newPreset.amount.replace(',', '.'));
         if (!newPreset.name.trim() || !Number.isFinite(amount) || amount <= 0 || !newPreset.categoryId) return;
 
-        await addQuickAddPreset({
-            name: newPreset.name.trim(),
-            amount,
-            categoryId: newPreset.categoryId,
-            icon: newPreset.icon
-        });
-
-        setNewPreset({ name: '', amount: '', categoryId: 0, icon: '💰' });
-        setShowAddNew(false);
-        loadData();
+        if (savingPreset) return;
+        setSavingPreset(true);
+        setPresetSaveError('');
+        try {
+            const name = newPreset.name.trim();
+            await addQuickAddPreset({ name, amount, categoryId: newPreset.categoryId, icon: newPreset.icon });
+            setNewPreset({ name: '', amount: '', categoryId: 0, icon: '💰' });
+            setShowAddNew(false);
+            setFeedback({ message: `Created ${name} preset.`, error: false });
+            await loadData().catch(error => {
+                console.error('Error refreshing Quick Add presets:', error);
+                setFeedback({ message: 'Preset saved, but Quick Add presets could not be refreshed.', error: true });
+            });
+        } catch (error) {
+            console.error('Error saving Quick Add preset:', error);
+            setPresetSaveError('The preset could not be saved. Try again.');
+        } finally {
+            setSavingPreset(false);
+        }
     }
 
     function handleDeletePreset(id: number) {
@@ -107,7 +140,11 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
         try {
             await deleteQuickAddPreset(deletePresetId);
             setDeletePresetId(null);
-            loadData();
+            await loadData();
+        } catch (error) {
+            console.error('Error deleting Quick Add preset:', error);
+            setDeletePresetId(null);
+            setFeedback({ message: 'Quick Add presets could not be updated. Try again.', error: true });
         } finally {
             setDeletingPreset(false);
         }
@@ -117,6 +154,29 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
     const getPresetLabel = (preset: QuickAddPreset, category?: Category) =>
         `Add ${preset.name} expense, ${category?.name ?? 'uncategorized'}, ${preset.amount.toFixed(2)} euros`;
 
+    const status = (
+        <div role="status" aria-atomic="true" className={feedback.error ? 'text-danger text-xs p-sm' : 'sr-only'}>
+            {feedback.message}
+        </div>
+    );
+    const presetDialogs = (
+        <>
+            {showAddNew && <AddNewPresetModal
+                newPreset={newPreset}
+                setNewPreset={setNewPreset}
+                onClose={() => {
+                    setPresetSaveError('');
+                    setShowAddNew(false);
+                }}
+                onSave={handleAddNewPreset}
+                categories={categories}
+                busy={savingPreset}
+                error={presetSaveError}
+            />}
+            <ConfirmDialog open={deletePresetId !== null} title="Delete quick-add preset?" description="The preset will be removed; existing transactions are unchanged." confirmLabel="Delete preset" danger busy={deletingPreset} onCancel={() => setDeletePresetId(null)} onConfirm={() => void confirmDeletePreset()} />
+        </>
+    );
+
     if (variant === 'sidebar') {
         return (
             <div className={`quick-add-sidebar ${isOpen ? 'is-open' : ''}`}>
@@ -125,7 +185,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
                         type="button"
                         aria-expanded={isOpen}
                         aria-controls="quick-add-sidebar-presets"
-                            className="flex flex-1 items-center gap-2 cursor-pointer hover:bg-concrete/50 transition-colors bg-transparent border-0 text-ink"
+                        className="min-h-11 flex flex-1 items-center gap-2 cursor-pointer hover:bg-concrete/50 transition-colors bg-transparent border-0 text-ink"
                         onClick={() => setIsOpen(!isOpen)}
                     >
                         <ChevronRight 
@@ -138,7 +198,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
                         <button
                             type="button"
                             aria-label={isEditing ? "Done editing presets" : "Edit presets"}
-                            className={`p-1 hover:bg-concrete rounded-sm transition-colors ${isEditing ? 'text-ink' : 'text-muted'}`}
+                            className={`btn btn-ghost btn-icon hover:bg-concrete rounded-sm transition-colors ${isEditing ? 'text-ink' : 'text-muted'}`}
                             onClick={(e) => { e.stopPropagation(); setIsEditing(!isEditing); }}
                             title={isEditing ? "Done editing" : "Edit preset"}
                         >
@@ -181,7 +241,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
 
                                         {isEditing && (
                                             <button
-                                                className="absolute right-1 top-1/2 -translate-y-1/2 p-1.5 bg-paper shadow-sm border border-border text-danger hover:bg-danger hover:text-white transition-all z-10 rounded-sm"
+                                                className="btn-icon absolute right-1 top-1/2 -translate-y-1/2 bg-paper shadow-sm border border-border text-danger hover:bg-danger hover:text-[var(--on-danger)] transition-all z-10 rounded-sm"
                                                 onClick={(e) => { e.stopPropagation(); handleDeletePreset(preset.id!); }}
                                                 aria-label={`Delete ${preset.name} preset`}
                                                 title="Delete preset"
@@ -196,7 +256,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
 
                         <button
                             type="button"
-                            className="w-full py-sm px-md flex items-center gap-2 text-ink hover:bg-concrete transition-all border-t border-border mt-1"
+                            className="w-full min-h-11 py-sm px-md flex items-center gap-2 text-ink hover:bg-concrete transition-all border-t border-border mt-1"
                             onClick={(e) => { e.stopPropagation(); setShowAddNew(true); }}
                             aria-label="Create new preset"
                             title="Create new preset"
@@ -207,14 +267,8 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
                     </div>
                 )}
 
-                {showAddNew && <AddNewPresetModal 
-                    newPreset={newPreset} 
-                    setNewPreset={setNewPreset} 
-                    onClose={() => setShowAddNew(false)} 
-                    onSave={handleAddNewPreset}
-                    categories={categories}
-                />}
-                <ConfirmDialog open={deletePresetId !== null} title="Delete quick-add preset?" description="The preset will be removed; existing transactions are unchanged." confirmLabel="Delete preset" danger busy={deletingPreset} onCancel={() => setDeletePresetId(null)} onConfirm={() => void confirmDeletePreset()} />
+                {status}
+                {presetDialogs}
             </div>
         );
     }
@@ -222,11 +276,11 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
     return (
         <>
             <div className="quick-add-container">
-                <div className={`quick-add-panel ${isExpanded ? 'open' : 'closed'}`}>
+                <div className="quick-add-panel open" hidden={!isExpanded}>
                     <div className="panel-header">
                         <span className="panel-title">QUICK ADD</span>
                         <button
-                            className={`btn-xs-icon ${isEditing ? 'text-ink' : 'text-muted'}`}
+                            className={`btn btn-ghost btn-icon ${isEditing ? 'text-ink' : 'text-muted'}`}
                             onClick={() => setIsEditing(!isEditing)}
                             title={isEditing ? "Done editing" : "Edit preset"}
                         >
@@ -277,7 +331,7 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
 
                                             {isEditing && (
                                                 <button
-                                                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 bg-paper shadow-sm border border-border text-danger hover:bg-danger hover:text-white transition-all z-10 rounded-sm"
+                                                    className="btn-icon absolute right-2 top-1/2 -translate-y-1/2 bg-paper shadow-sm border border-border text-danger hover:bg-danger hover:text-[var(--on-danger)] transition-all z-10 rounded-sm"
                                                     onClick={(e) => { e.stopPropagation(); handleDeletePreset(preset.id!); }}
                                                     aria-label={`Delete ${preset.name} preset`}
                                                     title="Delete preset"
@@ -314,14 +368,8 @@ export const QuickAddWidget = memo(function QuickAddWidget({ onTransactionAdded,
                 </button>
             </div>
 
-            {showAddNew && <AddNewPresetModal 
-                newPreset={newPreset} 
-                setNewPreset={setNewPreset} 
-                onClose={() => setShowAddNew(false)} 
-                onSave={handleAddNewPreset}
-                categories={categories}
-            />}
-            <ConfirmDialog open={deletePresetId !== null} title="Delete quick-add preset?" description="The preset will be removed; existing transactions are unchanged." confirmLabel="Delete preset" danger busy={deletingPreset} onCancel={() => setDeletePresetId(null)} onConfirm={() => void confirmDeletePreset()} />
+            {status}
+            {presetDialogs}
         </>
     );
 });
@@ -332,17 +380,20 @@ interface AddNewPresetModalProps {
     onClose: () => void;
     onSave: () => void;
     categories: Category[];
+    busy: boolean;
+    error: string;
 }
 
-function AddNewPresetModal({ newPreset, setNewPreset, onClose, onSave, categories }: AddNewPresetModalProps) {
+function AddNewPresetModal({ newPreset, setNewPreset, onClose, onSave, categories, busy, error }: AddNewPresetModalProps) {
+    const nameRef = useRef<HTMLInputElement>(null);
     const parsedAmount = Number(newPreset.amount.replace(',', '.'));
     const isValid = Boolean(newPreset.name.trim()) && Number.isFinite(parsedAmount) && parsedAmount > 0 && newPreset.categoryId > 0;
 
     return (
-        <Dialog titleId="preset-dialog-title" onClose={onClose} className="modal-condensed">
+        <Dialog titleId="preset-dialog-title" onClose={onClose} busy={busy} initialFocusRef={nameRef} className="modal-condensed">
                 <div className="panel-header">
                     <h2 id="preset-dialog-title" className="text-sm font-mono uppercase tracking-wider m-0">NEW PRESET</h2>
-                    <button className="text-ink/50 hover:text-ink" onClick={onClose} aria-label="Close" title="Close">
+                    <button className="btn btn-ghost btn-icon" onClick={onClose} disabled={busy} aria-label="Close" title="Close">
                         <X size={20} />
                     </button>
                 </div>
@@ -352,6 +403,7 @@ function AddNewPresetModal({ newPreset, setNewPreset, onClose, onSave, categorie
                     <div>
                         <label htmlFor="preset-name" className="text-[10px] font-mono uppercase text-muted mb-xs block">NAME</label>
                         <input
+                            ref={nameRef}
                             id="preset-name"
                             type="text"
                             className="input w-full"
@@ -395,21 +447,23 @@ function AddNewPresetModal({ newPreset, setNewPreset, onClose, onSave, categorie
                             ))}
                         </select>
                     </div>
+                    {error && <p role="alert" className="text-danger text-xs">{error}</p>}
                 </div>
 
                 <div className="p-md border-t border-border flex justify-end gap-sm bg-concrete/30">
                     <button 
                         className="btn btn-secondary text-xs" 
                         onClick={onClose}
+                        disabled={busy}
                     >
                         Cancel
                     </button>
                     <button
                         className="btn btn-primary text-xs flex items-center gap-2"
                         onClick={onSave}
-                        disabled={!isValid}
+                        disabled={!isValid || busy}
                     >
-                        <span>SAVE</span>
+                        <span>{busy ? 'Saving…' : 'SAVE'}</span>
                         <ArrowRight size={12} />
                     </button>
                 </div>

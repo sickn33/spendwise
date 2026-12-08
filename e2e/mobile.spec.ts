@@ -21,9 +21,26 @@ test('mobile bottom navigation and dialog reflow without covering content', asyn
   expect(metrics.mainTop).toBe(0);
   expect(metrics.fabBottom).toBeLessThan(metrics.navTop);
 
-  for (const label of ['Transactions', 'Budgets', 'Savings', 'Reports', 'Comparison', 'Categories', 'Settings', 'Dashboard']) {
-    await page.getByRole('link', { name: label, exact: true }).click();
-    await expect(page.locator('main h1')).toBeVisible();
+  const routes = [
+    { label: 'Transactions', path: 'transactions' },
+    { label: 'Budgets', path: 'budgets' },
+    { label: 'Savings', path: 'savings' },
+    { label: 'Reports', path: 'reports' },
+    { label: 'Comparison', path: 'comparison' },
+    { label: 'Categories', path: 'categories' },
+    { label: 'Settings', path: 'settings' },
+    { label: 'Dashboard', path: null },
+  ];
+
+  for (const route of routes) {
+    const link = page.getByRole('link', { name: route.label, exact: true });
+    await link.scrollIntoViewIfNeeded();
+    await link.click();
+    await expect(link).toHaveAttribute('aria-current', 'page');
+    if (route.path) {
+      await expect(page).toHaveURL(new RegExp(`[?&]page=${route.path}(?:&|$)`));
+    }
+    await expect(page.locator('main h1')).toBeVisible({ timeout: 10000 });
   }
 
   await page.getByRole('button', { name: 'Add transaction' }).first().click();

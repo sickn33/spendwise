@@ -1,4 +1,5 @@
 // Auto-classification service for SpendWise
+import Dexie from 'dexie';
 import { db, getCategories } from '../db/database';
 
 
@@ -30,97 +31,126 @@ function extractMerchant(description: string): string {
     return normalized.split(' ').slice(0, 3).join(' ');
 }
 
-// Classify a transaction based on its description and details
+interface CategorySnapshot {
+    named: ReadonlyMap<string, number>;
+    categoryIds: ReadonlySet<number>;
+    keywords: ReadonlyArray<{ keyword: string; categoryId: number }>;
+    incomeId: number;
+    expenseId: number;
+}
+
+let historyLoad: Promise<void> | undefined;
+
+export function invalidateClassifierCache(): void {
+    merchantCache.clear();
+    historyLoad = undefined;
+}
+
+export function clearMerchantCache(): void {
+    invalidateClassifierCache();
+}
+
+Dexie.on('storagemutated', parts => {
+    const prefix = `idb://${db.name}`;
+    if (parts[`${prefix}/categories/`] || parts[`${prefix}/transactions/:dels`]) {
+        invalidateClassifierCache();
+    }
+});
+
+export async function initializeClassifier(): Promise<void> {
+    invalidateClassifierCache();
+}
+
+// Called by app startup and after restoring a backup. History is loaded on demand.
+export async function buildMerchantCacheFromHistory(): Promise<void> {
+    await initializeClassifier();
+}
+
+function loadRecentMerchantHistory(): Promise<void> {
+    if (historyLoad) return historyLoad;
+
+    const pending = db.transactions.orderBy('date').reverse().limit(1000).toArray()
+        .then(transactions => {
+            if (historyLoad !== pending) return;
+            for (const transaction of transactions) {
+                const merchant = extractMerchant(transaction.description);
+                if (merchant && !merchantCache.has(merchant)) {
+                    merchantCache.set(merchant, transaction.categoryId);
+                }
+            }
+        }).catch(error => {
+            if (historyLoad === pending) historyLoad = undefined;
+            throw error;
+        });
+    historyLoad = pending;
+    return pending;
+}
+
+export async function loadCategorySnapshot(): Promise<CategorySnapshot> {
+    const categories = await getCategories();
+    const named = new Map<string, number>();
+    const keywords: Array<{ keyword: string; categoryId: number }> = [];
+    for (const category of categories) {
+        if (category.id === undefined) continue;
+        named.set(category.name.trim().toLowerCase(), category.id);
+        for (const rawKeyword of category.keywords) {
+            const keyword = normalizeText(rawKeyword);
+            if (keyword) keywords.push({ keyword, categoryId: category.id });
+        }
+    }
+
+    return {
+        named,
+        categoryIds: new Set(named.values()),
+        keywords: keywords.sort((a, b) => b.keyword.length - a.keyword.length),
+        incomeId: named.get('incoming transfers') ?? categories.find(c => c.isDefault && c.isIncome)?.id ?? 1,
+        expenseId: named.get('other expenses') ?? categories.find(c => c.isDefault && !c.isIncome)?.id ?? 1
+    };
+}
+
+export function classifyWithSnapshot(
+    snapshot: CategorySnapshot,
+    description: string,
+    details: string,
+    amount: number,
+    cardCategory?: string
+): ClassificationResult {
+    const directId = snapshot.named.get(cardCategory?.trim().toLowerCase() ?? '');
+    if (directId !== undefined) {
+        return { categoryId: directId, confidence: 1, method: 'bank-card' };
+    }
+
+    const searchText = normalizeText(`${description} ${details}`);
+    const match = snapshot.keywords.find(({ keyword }) => searchText.includes(keyword));
+    if (match) {
+        return {
+            categoryId: match.categoryId,
+            confidence: Math.min(0.8, 10 * match.keyword.length / searchText.length),
+            method: 'keyword'
+        };
+    }
+
+    const rememberedId = merchantCache.get(extractMerchant(description));
+    if (rememberedId !== undefined) {
+        return { categoryId: rememberedId, confidence: 0.9, method: 'merchant' };
+    }
+
+    return { categoryId: amount > 0 ? snapshot.incomeId : snapshot.expenseId, confidence: 0.3, method: 'default' };
+}
+
 export async function classifyTransaction(
     description: string,
     details: string,
     amount: number,
     cardCategory?: string
 ): Promise<ClassificationResult> {
-    const categories = await getCategories();
-    const searchText = normalizeText(`${description} ${details}`);
-    const merchant = extractMerchant(description);
-
-    // 1. Check if we have a cached merchant mapping
-    if (merchantCache.has(merchant)) {
-        const categoryId = merchantCache.get(merchant)!;
-        return { categoryId, confidence: 0.9, method: 'merchant' };
-    }
-
-    // 2. Try to match Card category directly
-    if (cardCategory) {
-        const matchedCategory = categories.find(
-            c => c.name.toLowerCase() === cardCategory.toLowerCase()
-        );
-        if (matchedCategory?.id) {
-            // Cache this merchant for future use
-            merchantCache.set(merchant, matchedCategory.id);
-            return { categoryId: matchedCategory.id, confidence: 1.0, method: 'bank-card' };
-        }
-    }
-
-    // 3. Keyword matching
-    let bestMatch: { categoryId: number; score: number } | null = null;
-
-    for (const category of categories) {
-        if (!category.id || !category.keywords.length) continue;
-
-        for (const keyword of category.keywords) {
-            const normalizedKeyword = normalizeText(keyword);
-            if (searchText.includes(normalizedKeyword)) {
-                const score = normalizedKeyword.length / searchText.length;
-                if (!bestMatch || score > bestMatch.score) {
-                    bestMatch = { categoryId: category.id, score };
-                }
-            }
-        }
-    }
-
-    if (bestMatch && bestMatch.score > 0.05) {
-        merchantCache.set(merchant, bestMatch.categoryId);
-        return {
-            categoryId: bestMatch.categoryId,
-            confidence: Math.min(0.8, bestMatch.score * 10),
-            method: 'keyword'
-        };
-    }
-
-// 4. Default to income or expense based on amount
-    const defaultCategory = categories.find(c =>
-        amount > 0 ? c.name === 'Incoming transfers' : c.name === 'Other expenses'
-    ) ?? categories.find(c => c.isDefault && c.isIncome === (amount > 0));
-
-    return {
-        categoryId: defaultCategory?.id || 1,
-        confidence: 0.3,
-        method: 'default'
-    };
+    const [snapshot] = await Promise.all([loadCategorySnapshot(), loadRecentMerchantHistory()]);
+    return classifyWithSnapshot(snapshot, description, details, amount, cardCategory);
 }
 
-// Learn from user corrections
 export function learnFromCorrection(description: string, categoryId: number): void {
     const merchant = extractMerchant(description);
-    merchantCache.set(merchant, categoryId);
-}
-
-// Clear the merchant cache
-export function clearMerchantCache(): void {
-    merchantCache.clear();
-}
-
-// Build merchant cache from existing transactions
-export async function buildMerchantCacheFromHistory(): Promise<void> {
-    const transactions = await db.transactions.toArray();
-
-    for (const transaction of transactions) {
-        const merchant = extractMerchant(transaction.description);
-        // Only cache if we haven't seen this merchant before or if the transaction is newer
-        if (!merchantCache.has(merchant)) {
-            merchantCache.set(merchant, transaction.categoryId);
-        }
-    }
-
-    console.log(`Built merchant cache with ${merchantCache.size} entries`);
+    if (merchant) merchantCache.set(merchant, categoryId);
 }
 
 // Get classification suggestions for a partial description

@@ -1,8 +1,12 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { db } from '../db/database';
-import { BACKUP_VERSION, createBackupSnapshot, parseBackupText, restoreBackup, restoreBackupFromText } from './backup';
+import { act, renderHook } from '@testing-library/react';
+import Dexie from 'dexie';
+import * as database from '../db/database';
+import { useLocalBackup } from '../hooks/useLocalBackup';
+import { BACKUP_VERSION, createBackupSnapshot, parseBackupText, restoreBackup, restoreBackupFromText, serializeBackup } from './backup';
 import type { BackupSnapshotV2 } from './backup';
 
+const { db } = database;
 const exportedAt = '2026-07-10T10:00:00.000Z';
 
 function validSnapshot(): BackupSnapshotV2 {
@@ -41,7 +45,7 @@ describe('versioned backup and restore', () => {
     await db.transactions.clear();
     await db.categories.clear();
 
-    const restored = await restoreBackupFromText(JSON.stringify(exported));
+    const restored = await restoreBackupFromText(serializeBackup(exported));
 
     expect(restored.version).toBe(BACKUP_VERSION);
     expect(restored.transactions[0].date).toBeInstanceOf(Date);
@@ -51,6 +55,38 @@ describe('versioned backup and restore', () => {
     expect(await db.quickAddPresets.count()).toBe(1);
     expect(await db.savingsGoals.count()).toBe(1);
     expect(await db.settings.count()).toBe(1);
+  });
+
+  it('takes an atomic snapshot while another transaction updates multiple tables', async () => {
+    await restoreBackup(validSnapshot());
+    const replacement = validSnapshot();
+    replacement.transactions[0].description = 'Dinner';
+    replacement.categories[0].name = 'Dining';
+    const orderBy = db.transactions.orderBy.bind(db.transactions);
+    let concurrentWrite: Promise<void> | undefined;
+    vi.spyOn(db.transactions, 'orderBy').mockImplementationOnce(index => {
+      expect(Dexie.currentTransaction?.mode).toBe('readonly');
+      concurrentWrite = Dexie.ignoreTransaction(() => restoreBackup(replacement));
+      return orderBy(index);
+    });
+
+    const exported = await createBackupSnapshot();
+    await concurrentWrite;
+
+    expect(exported.transactions[0].description).toBe('Lunch');
+    expect(exported.categories[0].name).toBe('Food');
+    expect((await db.transactions.get(1))?.description).toBe('Dinner');
+    expect((await db.categories.get(1))?.name).toBe('Dining');
+  });
+
+  it('serializes backup JSON compactly while preserving record content', () => {
+    const snapshot = validSnapshot();
+    snapshot.transactions[0].details = 'Notes with spaces\nand a newline';
+    const json = serializeBackup(snapshot);
+
+    expect(json).not.toContain('\n');
+    expect(json.length).toBeLessThan(JSON.stringify(snapshot, null, 2).length);
+    expect(parseBackupText(json).transactions[0].details).toBe(snapshot.transactions[0].details);
   });
 
   it('migrates a 1.0 backup by supplying the later collections and settings', () => {
@@ -93,6 +129,19 @@ describe('versioned backup and restore', () => {
     expect(() => parseBackupText(JSON.stringify(invalidSettings))).toThrow('monthlyBudget must be positive');
   });
 
+  it('validates a deep category chain and rejects a cycle near its root', () => {
+    const snapshot = validSnapshot();
+    const root = snapshot.categories[0];
+    snapshot.categories = Array.from({ length: 10_000 }, (_, index) => {
+      const id = 10_000 - index;
+      return { ...root, id, parentId: id > 1 ? id - 1 : undefined };
+    });
+
+    expect(parseBackupText(serializeBackup(snapshot)).categories).toHaveLength(10_000);
+    snapshot.categories[9_999].parentId = 2;
+    expect(() => parseBackupText(serializeBackup(snapshot))).toThrow('contains a cycle');
+  });
+
   it('rolls back all cleared and inserted tables when a restore write fails', async () => {
     await restoreBackup(validSnapshot());
     const replacement = validSnapshot();
@@ -105,4 +154,46 @@ describe('versioned backup and restore', () => {
     expect((await db.categories.get(1))?.name).toBe('Food');
     expect(await db.budgets.count()).toBe(1);
   });
+});
+
+it('debounces local backup writes and queues only the latest data during a write', async () => {
+  const write = vi.fn().mockResolvedValue(undefined);
+  let finishFirstWrite!: () => void;
+  const firstClose = new Promise<void>(resolve => { finishFirstWrite = resolve; });
+  const close = vi.fn().mockReturnValueOnce(firstClose).mockResolvedValue(undefined);
+  const createWritable = vi.fn().mockResolvedValue({ write, close });
+  const handle = { createWritable, queryPermission: vi.fn().mockResolvedValue('granted') };
+  const readHandle = vi.spyOn(database, 'getFileHandle').mockResolvedValue(handle as unknown as FileSystemFileHandle);
+  vi.useFakeTimers();
+  const { result, unmount } = renderHook(useLocalBackup);
+  try {
+    await act(async () => {});
+    expect(result.current.permissionStatus).toBe('granted');
+
+    const snapshot = vi.fn(async (value: number) => ({ value }));
+    const first = result.current.saveToBackup(() => snapshot(1));
+    const second = result.current.saveToBackup(() => snapshot(2));
+    await act(() => vi.advanceTimersByTimeAsync(499));
+    expect(createWritable).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(write.mock.calls).toEqual([['{"value":2}']]);
+
+    const third = result.current.saveToBackup(() => snapshot(3));
+    const fourth = result.current.saveToBackup(() => snapshot(4));
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(createWritable).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      finishFirstWrite();
+      await Promise.all([first, second, third, fourth]);
+    });
+    expect(createWritable).toHaveBeenCalledTimes(2);
+    expect(snapshot.mock.calls).toEqual([[2], [4]]);
+    expect(write.mock.calls).toEqual([['{"value":2}'], ['{"value":4}']]);
+  } finally {
+    unmount();
+    vi.useRealTimers();
+    readHandle.mockRestore();
+  }
 });

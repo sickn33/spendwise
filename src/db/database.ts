@@ -1,4 +1,6 @@
 import Dexie, { type EntityTable } from 'dexie';
+import { bumpLedgerVersion, invalidateQueryCache } from '../services/queryCache';
+import { addAmounts, fromCents, subtractAmounts, toCents } from '../utils/money';
 import type { Transaction, Category, UserSettings, Budget, QuickAddPreset, SavingsGoal, FileHandleRecord } from '../types';
 
 const CATEGORY_NAME_MAP: Record<string, string> = {
@@ -169,10 +171,30 @@ class SpendWiseDB extends Dexie {
             savingsGoals: '++id, name',
             fileHandles: '++id, name'
         });
+
+        this.version(5).stores({
+            transactions: '++id, date, categoryId, amount, description, [date+categoryId], [categoryId+date], *tags',
+            categories: '++id, name, parentId, isDefault',
+            settings: '++id',
+            budgets: '++id, categoryId',
+            quickAddPresets: '++id, categoryId',
+            savingsGoals: '++id, name',
+            fileHandles: '++id, name'
+        });
     }
 }
 
 export const db = new SpendWiseDB();
+
+// Dexie emits committed changes for table methods and explicit transactions,
+// including writes made by import and backup services through the exported db.
+Dexie.on('storagemutated', parts => {
+    const databasePrefix = `idb://${db.name}/`;
+    if (Object.keys(parts).some(key => key.startsWith(databasePrefix))) {
+        bumpLedgerVersion();
+        invalidateQueryCache();
+    }
+});
 
 function assertFiniteNonZeroAmount(amount: number, label: string): void {
     if (!Number.isFinite(amount) || amount === 0) {
@@ -288,34 +310,116 @@ export async function deleteTransaction(id: number): Promise<void> {
     await db.transactions.delete(id);
 }
 
-export async function getTransactions(filters?: {
+interface TransactionRange {
     dateFrom?: Date;
     dateTo?: Date;
     categoryId?: number;
-    limit?: number;
-}): Promise<Transaction[]> {
-    let collection = db.transactions.orderBy('date').reverse();
+}
 
-    if (filters?.dateFrom || filters?.dateTo) {
-        collection = db.transactions.where('date').between(
-            filters.dateFrom || new Date(0),
-            filters.dateTo || new Date(),
+function transactionsByDate({ dateFrom, dateTo, categoryId }: TransactionRange) {
+    if (categoryId !== undefined) {
+        return db.transactions.where('[categoryId+date]').between(
+            [categoryId, dateFrom ?? Dexie.minKey],
+            [categoryId, dateTo ?? Dexie.maxKey],
             true,
             true
-        ).reverse();
+        );
+    }
+    if (dateFrom && dateTo) return db.transactions.where('date').between(dateFrom, dateTo, true, true);
+    if (dateFrom) return db.transactions.where('date').aboveOrEqual(dateFrom);
+    if (dateTo) return db.transactions.where('date').belowOrEqual(dateTo);
+    return db.transactions.orderBy('date');
+}
+
+export async function getTransactions(filters: TransactionRange & { limit?: number } = {}): Promise<Transaction[]> {
+    const hasDateRange = Boolean(filters.dateFrom || filters.dateTo);
+    const collection = transactionsByDate({
+        categoryId: filters.categoryId || undefined,
+        dateFrom: hasDateRange ? filters.dateFrom ?? new Date(0) : undefined,
+        dateTo: hasDateRange ? filters.dateTo ?? new Date() : undefined
+    }).reverse();
+
+    if (filters.limit && filters.limit > 0) collection.limit(Math.floor(filters.limit));
+    const transactions = await collection.toArray();
+    return filters.limit && filters.limit < 0 ? transactions.slice(0, filters.limit) : transactions;
+}
+
+export interface TransactionsPageOptions extends TransactionRange {
+    minAmount?: number;
+    maxAmount?: number;
+    type?: 'all' | 'income' | 'expense';
+    search?: string;
+    searchQuery?: string;
+    sort?: 'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc' | 'description-asc';
+    /** Zero-based page index. */
+    page?: number;
+    pageSize?: number;
+}
+
+export interface TransactionsPage {
+    items: Transaction[];
+    totalCount: number;
+    totalIncome: number;
+    totalExpenses: number;
+    net: number;
+}
+
+export async function getTransactionsPage(options: TransactionsPageOptions = {}): Promise<TransactionsPage> {
+    const { page = 0, pageSize = 50, type = 'all', sort = 'date-desc', minAmount, maxAmount } = options;
+    if (!Number.isSafeInteger(page) || page < 0 || !Number.isSafeInteger(pageSize) || pageSize < 1) {
+        throw new RangeError('page must be a non-negative integer and pageSize must be a positive integer');
     }
 
-    let results = await collection.toArray();
+    return db.transaction('r', [db.transactions, db.categories], async () => {
+        const search = (options.search ?? options.searchQuery ?? '').trim().toLowerCase();
+        const categoryNames = search ? new Map((await getCategories()).map(c => [c.id, c.name])) : undefined;
+        const collection = transactionsByDate(options);
+        // IndexedDB orders equal index keys by primary key in the same cursor direction.
+        if (sort === 'date-desc') collection.reverse();
 
-    if (filters?.categoryId) {
-        results = results.filter(t => t.categoryId === filters.categoryId);
-    }
+        const byDate = sort === 'date-asc' || sort === 'date-desc';
+        const offset = page * pageSize;
+        const items: Transaction[] = [];
+        let totalCount = 0;
+        let income = 0;
+        let expenses = 0;
 
-    if (filters?.limit) {
-        results = results.slice(0, filters.limit);
-    }
+        await collection.each(transaction => {
+            const amount = transaction.amount;
+            const magnitude = Math.abs(amount);
+            if (type === 'income' && amount <= 0 || type === 'expense' && amount >= 0) return;
+            if (minAmount !== undefined && magnitude < minAmount || maxAmount !== undefined && magnitude > maxAmount) return;
+            if (search && ![
+                transaction.description,
+                transaction.details,
+                categoryNames?.get(transaction.categoryId),
+                ...(transaction.tags ?? [])
+            ].join(' ').toLowerCase().includes(search)) return;
 
-    return results;
+            if (!byDate || (totalCount >= offset && items.length < pageSize)) items.push(transaction);
+            totalCount++;
+            const cents = toCents(amount);
+            if (cents > 0) income += cents;
+            else expenses -= cents;
+        });
+
+        if (!byDate) {
+            items.sort((a, b) => {
+                const amountDifference = Math.abs(a.amount) - Math.abs(b.amount);
+                const order = sort === 'description-asc' ? a.description.localeCompare(b.description)
+                    : sort === 'amount-asc' ? amountDifference : -amountDifference;
+                return order || (a.id ?? 0) - (b.id ?? 0);
+            });
+        }
+
+        return {
+            items: byDate ? items : items.slice(offset, offset + pageSize),
+            totalCount,
+            totalIncome: fromCents(income),
+            totalExpenses: fromCents(expenses),
+            net: fromCents(income - expenses)
+        };
+    });
 }
 
 // Category operations
@@ -383,6 +487,17 @@ export async function bulkAddTransactions(transactions: Omit<Transaction, 'id' |
     })) as Transaction[];
 
     await db.transactions.bulkAdd(preparedTransactions);
+}
+
+export async function bulkDeleteTransactions(ids: number[]): Promise<void> {
+    await db.transaction('rw', db.transactions, () => db.transactions.bulkDelete(ids));
+}
+
+export async function bulkUpdateTransactionCategory(ids: number[], categoryId: number): Promise<void> {
+    const updatedAt = new Date();
+    await db.transaction('rw', db.transactions, () =>
+        db.transactions.where(':id').anyOf(ids).modify({ categoryId, updatedAt })
+    );
 }
 
 export async function clearAllTransactions(): Promise<void> {
@@ -541,7 +656,7 @@ export async function addToSavingsGoal(id: number, amount: number): Promise<void
         const goal = await db.savingsGoals.get(id);
         if (!goal) return;
         await db.savingsGoals.update(id, {
-            currentAmount: goal.currentAmount + amount,
+            currentAmount: addAmounts(goal.currentAmount, amount),
             updatedAt: new Date()
         });
     });
@@ -553,7 +668,7 @@ export async function withdrawFromSavingsGoal(id: number, amount: number): Promi
         const goal = await db.savingsGoals.get(id);
         if (!goal) return;
         await db.savingsGoals.update(id, {
-            currentAmount: Math.max(0, goal.currentAmount - amount),
+            currentAmount: Math.max(0, subtractAmounts(goal.currentAmount, amount)),
             updatedAt: new Date()
         });
     });

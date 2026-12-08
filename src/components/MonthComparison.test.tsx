@@ -68,7 +68,7 @@ describe('MonthComparison', () => {
   it('renders the complete comparison and reloads when navigating months', async () => {
     render(<MonthComparison />);
 
-    expect(await screen.findByRole('heading', { name: 'Monthly Comparison' })).toBeInTheDocument();
+    expect(await screen.findByTestId('comparison-chart')).toBeInTheDocument();
     expect(screen.getAllByText('Food').length).toBeGreaterThan(0);
     expect(screen.getByText('Warning')).toBeInTheDocument();
     expect(screen.getByTestId('comparison-chart')).toBeInTheDocument();
@@ -78,6 +78,26 @@ describe('MonthComparison', () => {
     await waitFor(() => expect(comparisonMock).toHaveBeenCalledTimes(2));
   });
 
+  it('retains the chart during refresh and shows unavailable zero-baseline changes', async () => {
+    comparisonMock.mockResolvedValueOnce({
+      ...comparisonData,
+      previousMonth: { ...comparisonData.previousMonth, totalIncome: 0, totalExpenses: 0 },
+      deltas: { ...comparisonData.deltas, income: { amount: 2000, percentage: 100, trend: 'up' } },
+    });
+    let finishLoad!: (value: typeof comparisonData) => void;
+    comparisonMock.mockImplementationOnce(() => new Promise(resolve => { finishLoad = resolve; }));
+    render(<MonthComparison />);
+    const chart = await screen.findByTestId('comparison-chart');
+    expect(screen.getAllByText('—')).toHaveLength(3);
+    expect(screen.queryByText('+100.0%')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+    expect(screen.getByTestId('comparison-chart')).toBe(chart);
+    expect(screen.getByRole('status')).toHaveTextContent('Updating comparison');
+    finishLoad(comparisonData);
+    await waitFor(() => expect(screen.getByRole('status')).toBeEmptyDOMElement());
+  });
+
   it('shows a retryable error when comparison loading fails', async () => {
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     comparisonMock.mockRejectedValueOnce(new Error('database unavailable'));
@@ -85,7 +105,7 @@ describe('MonthComparison', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Comparison data could not be loaded');
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByRole('heading', { name: 'Monthly Comparison' })).toBeInTheDocument();
+    expect(await screen.findByTestId('comparison-chart')).toBeInTheDocument();
     consoleError.mockRestore();
   });
 });

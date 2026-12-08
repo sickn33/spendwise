@@ -1,9 +1,10 @@
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SavingsGoals } from './SavingsGoals';
 import { addSavingsGoal, addToSavingsGoal, deleteSavingsGoal, getSavingsGoals, updateSavingsGoal, withdrawFromSavingsGoal } from '../db/database';
 
-// Mock dependencies
+import { formatCurrency } from '../utils/money';
+import type { SavingsGoal } from '../types';
 vi.mock('../db/database', () => ({
     getSavingsGoals: vi.fn(),
     addSavingsGoal: vi.fn(),
@@ -13,8 +14,8 @@ vi.mock('../db/database', () => ({
     withdrawFromSavingsGoal: vi.fn(),
 }));
 
-const mockGoals = [
-    { id: 1, name: 'Vacanza', targetAmount: 1000, currentAmount: 500, icon: '✈️', color: '#6366f1' },
+const mockGoals: SavingsGoal[] = [
+    { id: 1, name: 'Vacanza', targetAmount: 1000, currentAmount: 500, icon: '✈️', color: '#ffff00', createdAt: new Date(2026, 0, 1), updatedAt: new Date(2026, 0, 1) },
 ];
 
 describe('SavingsGoals Component', () => {
@@ -34,10 +35,14 @@ describe('SavingsGoals Component', () => {
         expect(screen.getByText('SAVED')).toBeInTheDocument();
         expect(screen.getByText('TARGET')).toBeInTheDocument();
         
-        // Check for amounts with mono font (should be present at least once)
-        const amountElements = screen.getAllByText(/€500\.00/);
-        expect(amountElements.length).toBeGreaterThan(0);
-        expect(screen.getByText(/€1000\.00/)).toBeInTheDocument();
+        const card = screen.getByRole('heading', { name: 'Vacanza' }).closest('.group') as HTMLElement;
+        const saved = within(card).getByText(formatCurrency(500));
+        expect(saved.style.color).toBe('');
+        expect(within(card).getByText(formatCurrency(1000))).toBeInTheDocument();
+        const progress = within(card).getByRole('progressbar', { name: 'Progress for Vacanza' });
+        expect(progress).toHaveAttribute('aria-valuenow', '50');
+        expect(progress.firstElementChild).toHaveStyle({ backgroundColor: '#ffff00' });
+        expect(within(card).getByRole('button', { name: 'Edit' }).closest('[class*="min-h-[44px]"]')).toBeTruthy();
     });
 
     it('opens new goal form with structural styling', async () => {
@@ -50,7 +55,7 @@ describe('SavingsGoals Component', () => {
         fireEvent.click(screen.getByText(/NEW GOAL/i));
 
         expect(screen.getByRole('heading', { name: /NEW GOAL/i })).toBeInTheDocument();
-        expect(screen.getByPlaceholderText('GOAL NAME')).toBeInTheDocument();
+        expect(screen.getByLabelText('GOAL NAME')).toHaveFocus();
     });
 
     it('creates, edits, funds, withdraws, and deletes goals', async () => {

@@ -22,10 +22,12 @@ function git(args, encoding = 'utf8') {
   return execFileSync('git', args, { encoding, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
+function isNoreplyEmail(email) {
+  return /^[A-Z0-9._%+-]+@users\.noreply\.github\.com$/iu.test(email);
+}
+
 function allowedEmail(email) {
-  const normalized = email.toLowerCase();
-  return /@example\.(?:com|org|net)$/u.test(normalized)
-    || normalized.endsWith('@users.noreply.github.com');
+  return /@example\.(?:com|org|net)$/iu.test(email) || isNoreplyEmail(email);
 }
 
 function redactEmails(value) {
@@ -69,7 +71,7 @@ for (const path of paths) {
   try {
     inspectPath(path, fileContents(path));
   } catch {
-    continue;
+    violations.push(`${redactEmails(path)}: unable to inspect tracked file`);
   }
 }
 
@@ -82,7 +84,7 @@ if (checkConfig) {
   } catch {
     // Missing identity must fail closed before a commit.
   }
-  if (!configuredEmail || !configuredEmail.toLowerCase().endsWith('@users.noreply.github.com')) {
+  if (!isNoreplyEmail(configuredEmail)) {
     violations.push('git config user.email must use a GitHub noreply address');
   }
 }
@@ -96,7 +98,8 @@ function inspectEffectiveIdentity(variable, label) {
     return;
   }
   const emails = [...identity.matchAll(emailPattern)].map(match => match[0]);
-  if (emails.length !== 1 || !emails.every(allowedEmail)) {
+  const address = identity.match(/ <([^<>]*)> \d+ [+-]\d{4}$/mu)?.[1] ?? '';
+  if (emails.length !== 1 || !isNoreplyEmail(address)) {
     violations.push(`effective ${label} email must use a GitHub noreply address`);
   }
 }
@@ -128,11 +131,11 @@ function inspectCommit(ref) {
   const safeRef = redactEmails(ref);
   let commitEmails = [];
   try {
-    commitEmails = git(['show', '-s', '--format=%ae%n%ce', ref]).trim().split('\n').filter(Boolean);
+    commitEmails = git(['show', '-s', '--format=%ae%n%ce', ref]).trimEnd().split('\n');
   } catch {
     violations.push(`unable to inspect commit metadata for ${safeRef}`);
   }
-  if (commitEmails.some(email => !email.toLowerCase().endsWith('@users.noreply.github.com'))) {
+  if (commitEmails.length !== 2 || !commitEmails.every(isNoreplyEmail)) {
     violations.push(`${safeRef}: author and committer emails must use GitHub noreply addresses`);
   }
   try {
@@ -155,20 +158,17 @@ function inspectTag(ref) {
     return;
   }
   if (objectType === 'tag') {
-    let taggerEmail = '';
     try {
-      taggerEmail = git(['for-each-ref', '--format=%(taggeremail)', ref]).trim();
+      const tag = git(['cat-file', 'tag', ref]);
+      const messageStart = tag.indexOf('\n\n');
+      const headers = messageStart === -1 ? tag : tag.slice(0, messageStart);
+      const taggerEmail = headers.match(/^tagger .* <([^<>]*)> \d+ [+-]\d{4}$/mu)?.[1] ?? '';
+      if (!isNoreplyEmail(taggerEmail)) {
+        violations.push(`${safeRef}: tagger email must use a GitHub noreply address`);
+      }
+      if (messageStart !== -1) inspectText(`${ref}: tag message`, tag.slice(messageStart + 2));
     } catch {
-      violations.push(`unable to inspect tagger metadata for ${safeRef}`);
-    }
-    const emails = [...taggerEmail.matchAll(emailPattern)].map(match => match[0]);
-    if (emails.length !== 1 || !emails.every(allowedEmail)) {
-      violations.push(`${safeRef}: tagger email must use a GitHub noreply address`);
-    }
-    try {
-      inspectText(`${ref}: tag message`, git(['for-each-ref', '--format=%(contents)', ref]));
-    } catch {
-      violations.push(`unable to inspect tag message for ${safeRef}`);
+      violations.push(`unable to inspect annotated tag metadata for ${safeRef}`);
     }
   }
   inspectCommit(`${ref}^{commit}`);

@@ -4,11 +4,12 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Dashboard } from './components/Dashboard';
 import { Settings } from './components/Settings';
-import { getMonthlyStats, getCategoryBreakdown } from './services/analytics';
+import { getDashboardBundle, getMonthlyStats, getCategoryBreakdown } from './services/analytics';
 import type { MonthlyStats } from './types';
 
 // Mock dependencies
 vi.mock('./services/analytics', () => ({
+    getDashboardBundle: vi.fn(),
     getMonthlyStats: vi.fn(),
     getCategoryBreakdown: vi.fn(),
     getDailyAverageSpending: vi.fn().mockResolvedValue(0),
@@ -33,13 +34,32 @@ vi.mock('react-chartjs-2', () => ({
 describe('Accessibility Verification', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        vi.mocked(getMonthlyStats).mockResolvedValue({
+        const stats: MonthlyStats = {
             totalExpenses: 100,
             totalIncome: 200,
             transactionCount: 5,
             dailyAverage: 3.33
-        } satisfies MonthlyStats);
+        };
+        vi.mocked(getMonthlyStats).mockResolvedValue(stats);
         vi.mocked(getCategoryBreakdown).mockResolvedValue([]);
+        vi.mocked(getDashboardBundle).mockResolvedValue({
+            summary: { ...stats, month: '2026-07', categoryBreakdown: {} },
+            previousStats: {
+                totalExpenses: 90,
+                totalIncome: 180,
+                transactionCount: 4,
+                dailyAverage: 3,
+                month: '2026-06',
+                categoryBreakdown: {}
+            },
+            categoryBreakdown: [],
+            monthlyTrend: [],
+            dailyTrend: [],
+            dailyAverage: 3.33,
+            topExpenses: [],
+            transactions: [],
+            categories: []
+        });
     });
 
     it('text-muted utility uses theme variable (no opacity-based contrast reduction)', async () => {

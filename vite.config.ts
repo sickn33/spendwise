@@ -26,6 +26,7 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
+        onlyExplicitManualChunks: true,
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("chart.js") || id.includes("react-chartjs-2")) return "charts";

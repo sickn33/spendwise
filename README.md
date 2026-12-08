@@ -5,10 +5,11 @@ SpendWise is an offline-first personal finance web app. It stores the core ledge
 ## What it does
 
 - Records income and expenses with categories, dates, notes, tags, and account metadata.
-- Shows monthly totals, category distribution, trends, daily averages, reports, and month-to-month comparisons.
+- Shows monthly totals, category distribution, trends, daily averages, reports, and month-to-month comparisons. Dashboard charts include accessible data tables.
 - Manages category budgets, savings goals, and reusable quick-add presets.
-- Imports supported card-statement Excel files with preview, duplicate detection, and opt-in updates of modified rows.
-- Exports transactions to CSV or Excel and reports to PDF.
+- Imports supported card-statement Excel files, CSV files with supported headers, and SpendWise XLSX exports. Review new and changed rows in a filterable, paginated preview before importing.
+- Exports transactions to CSV or reimportable XLSX and reports to PDF.
+- Categorizes or deletes selected transactions in bulk and supports undo for individual deletions.
 - Creates and restores a versioned JSON backup of transactions, categories, budgets, presets, goals, and settings. Restore validates the complete payload before an atomic IndexedDB replacement; supported browsers can also write backups to a user-selected local file.
 - Optionally reads matching messages through Google OAuth and the read-only Gmail scope to import card transactions.
 - Runs as an installable PWA under the `/spendwise/` GitHub Pages base path.
@@ -23,7 +24,7 @@ Browser storage can be cleared by the browser, private-mode lifecycle, or the us
 
 ## Requirements and local development
 
-- Node.js 20.19 or newer
+- Node.js 22 or newer
 - npm 11 (the expected version is declared in `package.json`)
 
 ```bash
@@ -39,6 +40,14 @@ to use GitHub `noreply`, including environment and `--author` overrides. The pre
 CI inspect every new commit tree plus its message and metadata before publication or deploy.
 
 The development URL is normally `http://localhost:5173/spendwise/`.
+
+## Keyboard shortcuts
+
+- `Alt+N` opens a new transaction.
+- `Alt+/` focuses transaction search.
+- `Alt+1` through `Alt+8` switch pages in sidebar order.
+
+The Keyboard shortcuts dialog lets you opt into single-key shortcuts (`N`, `/`, and `?`). SpendWise saves that preference in the browser.
 
 ## Quality gates
 
@@ -68,7 +77,7 @@ The production output is written to `dist/`. `npm run preview` serves that build
 - `src/services/analytics.ts`: totals, breakdowns, trends, and report data.
 - `src/services/comparison.ts`: month comparison and generated insights.
 - `src/services/classifier.ts`: keyword/history categorization.
-- `src/services/importer.ts`: Excel preview/import and CSV/Excel export.
+- `src/services/importer.ts`: CSV and XLSX import previews, duplicate handling, and exports.
 - `src/services/gmailSync.ts` and `cardEmailParser.ts`: optional Gmail boundary and card-email parsing.
 - `src/services/backup.ts`: versioned backup creation, migration, strict validation, and atomic restore.
 - `src/hooks/useLocalBackup.ts`: File System Access API integration.
@@ -80,7 +89,7 @@ Navigation uses base-path-safe query routes such as `/spendwise/?page=reports`; 
 ## Current product limits
 
 - No server account, cloud sync, multi-currency conversion, or automatic recurring scheduler.
-- Excel import expects the supported card-statement layout; it is not a generic CSV importer.
+- Imports require supported date, description, and amount headers. Use a supported card statement or a SpendWise export as a template.
 - Gmail parsing depends on matching supported notification formats and should always be reviewed after import.
 - The ledger renders at most 200 transactions per page; filtering and totals still operate across the full local dataset.
 - Restore accepts supported JSON backup versions up to 10 MB and 100,000 records per table.

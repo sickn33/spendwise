@@ -1,58 +1,89 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  getMonthlyStats: vi.fn(),
+  getTransactions: vi.fn(),
   getCategories: vi.fn(),
-  getSettings: vi.fn(),
-  toArray: vi.fn(),
+  getSettings: vi.fn()
 }));
 
-vi.mock('../db/database', () => ({
-  getCategories: mocks.getCategories,
-  getSettings: mocks.getSettings,
-  db: {
-    transactions: {
-      where: vi.fn(() => ({
-        between: vi.fn(() => ({ toArray: mocks.toArray })),
-      })),
-    },
-  },
-}));
-
-vi.mock('./analytics', () => ({ getMonthlyStats: mocks.getMonthlyStats }));
+vi.mock('../db/database', () => mocks);
 
 import { generateMonthlyInsights, generatePrediction, getMonthlyComparison } from './comparison';
+import { invalidateQueryCache } from './queryCache';
 
 const category = { id: 1, name: 'Food', icon: 'F', color: '#123', keywords: [], isDefault: true, isIncome: false };
 
 describe('comparison analytics', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 0, 15, 12));
+    invalidateQueryCache();
     mocks.getCategories.mockResolvedValue([category]);
     mocks.getSettings.mockResolvedValue({ monthlyBudget: 1000 });
-    mocks.toArray.mockResolvedValue([]);
-    mocks.getMonthlyStats.mockImplementation(async (date: Date) => {
-      const current = date.getFullYear() === 2026 && date.getMonth() === 0;
-      const expenses = current ? 300 : 200;
-      return {
-        month: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
-        totalIncome: current ? 1000 : 900,
-        totalExpenses: expenses,
-        categoryBreakdown: { 1: expenses },
-        transactionCount: current ? 3 : 2,
-      };
-    });
+    mocks.getTransactions.mockResolvedValue([]);
   });
 
-  it('assembles deltas, category comparisons, metrics, insights, and finite predictions', async () => {
-    const result = await getMonthlyComparison(new Date(2026, 0, 15));
+  afterEach(() => vi.useRealTimers());
 
+  it('assembles comparison, metrics and prediction from one indexed range read', async () => {
+    mocks.getTransactions.mockResolvedValue([
+      { amount: -300, categoryId: 1, date: new Date(2026, 0, 16) },
+      { amount: 1000, categoryId: 1, date: new Date(2026, 0, 10) },
+      { amount: -200, categoryId: 1, date: new Date(2025, 11, 10) },
+      { amount: 900, categoryId: 1, date: new Date(2025, 11, 10) }
+    ]);
+
+    const date = new Date(2026, 0, 15);
+    const [result] = await Promise.all([getMonthlyComparison(date), getMonthlyComparison(date)]);
+
+    expect(mocks.getTransactions).toHaveBeenCalledTimes(1);
+    expect(mocks.getCategories).toHaveBeenCalledTimes(1);
     expect(result.deltas.expenses.amount).toBe(100);
     expect(result.categoryComparison[0].category.name).toBe('Food');
     expect(result.categoryComparison[0].trend).toBe('increased');
     expect(result.metrics.spendingVelocity.projectedTotal).toBe(0);
-    expect(Number.isFinite(result.prediction?.predictedExpenses)).toBe(true);
+    expect(result.metrics.biggestExpenseDay.current?.amount).toBe(300);
+    expect(result.prediction?.predictedExpenses).toBe(66.67);
     expect(result.insights.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    [-100, -80, 20, 'up'],
+    [-80, -100, -25, 'down'],
+    [-100, 25, 125, 'up'],
+    [100, -25, -125, 'down'],
+    [0, -25, 0, 'down'],
+    [0, 25, 0, 'up']
+  ])('compares net balances from %s to %s', async (previous, current, percentage, trend) => {
+    mocks.getTransactions.mockResolvedValue([
+      { amount: current, categoryId: 1, date: new Date(2026, 0, 10) },
+      { amount: previous, categoryId: 1, date: new Date(2025, 11, 10) }
+    ]);
+    const result = await getMonthlyComparison(new Date(2026, 0, 15));
+    expect(result.deltas.netChange).toEqual({ amount: current - previous, percentage, trend });
+  });
+
+  it('keeps expense totals, averages and prediction cent-accurate', async () => {
+    mocks.getTransactions.mockResolvedValue([
+      { amount: -0.1, categoryId: 1, date: new Date(2026, 0, 10) },
+      { amount: -0.2, categoryId: 1, date: new Date(2026, 0, 10) },
+      { amount: -0.1, categoryId: 1, date: new Date(2025, 11, 10) },
+      { amount: -0.2, categoryId: 1, date: new Date(2025, 11, 10) }
+    ]);
+    const result = await getMonthlyComparison(new Date(2026, 0, 15));
+    expect(result.currentMonth.totalExpenses).toBe(0.3);
+    expect(result.deltas.expenses).toEqual({ amount: 0, percentage: 0, trend: 'stable' });
+    expect(result.categoryComparison[0].current.averageTransaction).toBe(0.15);
+    expect(result.metrics.biggestExpenseDay.current?.amount).toBe(0.3);
+    expect(result.metrics.spendingVelocity.projectedTotal).toBe(0.62);
+    expect((await generatePrediction(6)).predictedExpenses).toBe(0.1);
+    expect(mocks.getTransactions).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads prediction history and a disjoint comparison period separately', async () => {
+    await getMonthlyComparison(new Date(2020, 0, 1));
+    expect(mocks.getTransactions).toHaveBeenCalledTimes(2);
   });
 
   it('covers positive, warning, new-category, and velocity insight branches', async () => {

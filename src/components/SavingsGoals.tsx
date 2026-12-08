@@ -1,12 +1,14 @@
-import { useState, useEffect, useCallback, memo } from 'react';
+import { useState, useEffect, useCallback, memo, useRef } from 'react';
 import { getSavingsGoals, addSavingsGoal, updateSavingsGoal, deleteSavingsGoal, addToSavingsGoal, withdrawFromSavingsGoal } from '../db/database';
 import type { SavingsGoal } from '../types';
 import { format, differenceInDays } from 'date-fns';
 import { Plus, Edit2, Trash2, X, Save, Target, TrendingUp, Calendar, PlusCircle } from 'lucide-react';
 import { Dialog } from './Dialog';
 import { ConfirmDialog } from './ConfirmDialog';
+import { formatCurrency } from '../utils/money';
 
 export const SavingsGoals = memo(function SavingsGoals() {
+    const nameRef = useRef<HTMLInputElement>(null);
     const [goals, setGoals] = useState<SavingsGoal[]>([]);
     const [loading, setLoading] = useState(true);
     const [showForm, setShowForm] = useState(false);
@@ -137,7 +139,7 @@ export const SavingsGoals = memo(function SavingsGoals() {
     }
 
     return (
-        <div className="space-y-lg">
+        <div className="space-y-lg [&_button]:min-h-[44px] [&_button]:min-w-[44px]">
             {/* Header */}
             <div className="flex items-center justify-between">
                 <div>
@@ -173,7 +175,7 @@ export const SavingsGoals = memo(function SavingsGoals() {
                             >
                                 <div className="flex justify-between items-start mb-md">
                                     <div className="flex items-center gap-md">
-                                        <div className="w-10 h-10 flex items-center justify-center bg-concrete/20 text-xl rounded-none structural-border border-border">
+                                        <div className="w-10 h-10 flex items-center justify-center bg-concrete/20 text-xl rounded-none structural-border border-border" style={{ borderColor: goal.color }}>
                                             {goal.icon}
                                         </div>
                                         <div>
@@ -211,14 +213,14 @@ export const SavingsGoals = memo(function SavingsGoals() {
                                 <div className="grid grid-cols-2 gap-md mb-md">
                                     <div>
                                         <div className="text-tiny font-mono uppercase text-muted mb-xs">SAVED</div>
-                                        <div className="text-lg font-mono font-bold" style={{ color: goal.color }}>
-                                            €{goal.currentAmount.toFixed(2)}
+                                        <div className="text-lg font-mono font-bold">
+                                            {formatCurrency(goal.currentAmount)}
                                         </div>
                                     </div>
                                     <div className="text-right">
                                         <div className="text-tiny font-mono uppercase text-muted mb-xs">TARGET</div>
                                         <div className="text-lg font-mono font-bold">
-                                            €{goal.targetAmount.toFixed(2)}
+                                            {formatCurrency(goal.targetAmount)}
                                         </div>
                                     </div>
                                 </div>
@@ -229,18 +231,19 @@ export const SavingsGoals = memo(function SavingsGoals() {
                                         <span>PROGRESS</span>
                                         <span>{percentage.toFixed(0)}%</span>
                                     </div>
-                                    <div className="h-2 w-full bg-concrete overflow-hidden">
+                                    <div className="h-2 w-full bg-concrete overflow-hidden" role="progressbar"
+                                        aria-label={`Progress for ${goal.name}`} aria-valuenow={Math.round(percentage)}>
                                         <div
                                             className="h-full transition-all duration-500 ease-out"
                                             style={{
                                                 width: `${percentage}%`,
-                                                background: isComplete ? 'var(--success)' : goal.color
+                                                backgroundColor: goal.color
                                             }}
                                         />
                                     </div>
                                 </div>
 
-                                <div className="flex items-center justify-between pt-sm border-t border-dotted border-border">
+                                <div className="flex flex-wrap items-center justify-between gap-sm pt-sm border-t border-dotted border-border">
                                     {isComplete ? (
                                         <div className="flex items-center gap-xs text-success font-mono text-sm uppercase font-bold">
                                             <Target size={14} />
@@ -249,13 +252,23 @@ export const SavingsGoals = memo(function SavingsGoals() {
                                     ) : (
                                         <div className="flex items-center gap-xs text-muted font-mono text-xs uppercase">
                                             <TrendingUp size={14} />
-                                            REMAINING €{remaining.toFixed(2)}
+                                            REMAINING {formatCurrency(remaining)}
                                         </div>
+                                    )}
+
+                                    {showContribute !== goal.id && (
+                                        <button
+                                            className="btn btn-ghost btn-icon bg-paper hover:bg-concrete structural-border border-border shadow-none"
+                                            onClick={() => setShowContribute(goal.id!)}
+                                            aria-label="MANAGE_FUNDS"
+                                        >
+                                            <PlusCircle size={16} />
+                                        </button>
                                     )}
                                 </div>
 
                                 {/* Quick Contribute */}
-                                {showContribute === goal.id ? (
+                                {showContribute === goal.id && (
                                     <div className="absolute inset-x-0 bottom-0 top-auto bg-paper structural-border border-t-0 p-sm z-10 animate-in slide-in-from-top-2">
                                         <input
                                             type="number"
@@ -286,14 +299,6 @@ export const SavingsGoals = memo(function SavingsGoals() {
                                             Cancel
                                         </button>
                                     </div>
-                                ) : (
-                                    <button
-                                        className="absolute bottom-md right-md btn btn-ghost btn-icon bg-paper hover:bg-concrete structural-border border-border shadow-none"
-                                        onClick={() => setShowContribute(goal.id!)}
-                                        aria-label="MANAGE_FUNDS"
-                                    >
-                                        <PlusCircle size={16} />
-                                    </button>
                                 )}
                             </div>
                         );
@@ -315,7 +320,7 @@ export const SavingsGoals = memo(function SavingsGoals() {
 
             {/* Add/Edit Goal Modal - Data Entry Sheet Style */}
             {showForm && (
-                <Dialog titleId="savings-dialog-title" onClose={resetForm} className="max-w-[28rem] bg-paper structural-border shadow-none">
+                <Dialog titleId="savings-dialog-title" onClose={resetForm} initialFocusRef={nameRef} className="max-w-[28rem] bg-paper structural-border shadow-none">
                         <div className="flex items-center justify-between p-md border-b border-border">
                             <h2 id="savings-dialog-title" className="text-sm font-mono uppercase tracking-wider">
                                 {editingGoal ? 'EDIT GOAL' : 'NEW GOAL'}
@@ -334,12 +339,12 @@ export const SavingsGoals = memo(function SavingsGoals() {
                                 <label htmlFor="savings-goal-name" className="text-tiny font-mono uppercase text-muted">GOAL NAME</label>
                                 <input
                                     id="savings-goal-name"
+                                    ref={nameRef}
                                     type="text"
                                     className="w-full bg-transparent border-b border-border focus:border-ink py-xs font-mono text-sm focus:outline-none placeholder:text-muted/50"
                                     placeholder="GOAL NAME"
                                     value={formData.name}
                                     onChange={e => setFormData({ ...formData, name: e.target.value })}
-                                    autoFocus
                                 />
                             </div>
 

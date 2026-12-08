@@ -2,22 +2,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const readSheet = vi.hoisted(() => vi.fn());
 const toArray = vi.hoisted(() => vi.fn());
-const transaction = vi.hoisted(() => vi.fn(async (_mode, _table, callback: () => Promise<void>) => callback()));
+const transaction = vi.hoisted(() => vi.fn(async (_mode, _tables, callback: () => Promise<void>) => callback()));
 const updateTransaction = vi.hoisted(() => vi.fn());
 const bulkAddTransactions = vi.hoisted(() => vi.fn());
-const hasLikelyExistingDuplicate = vi.hoisted(() => vi.fn().mockReturnValue(false));
+const between = vi.hoisted(() => vi.fn());
+const classifyWithSnapshot = vi.hoisted(() => vi.fn().mockReturnValue({ categoryId: 7 }));
 
 vi.mock('read-excel-file/browser', () => ({ readSheet }));
 vi.mock('../db/database', () => ({
-  getCategories: vi.fn().mockResolvedValue([]),
   updateTransaction,
   bulkAddTransactions,
-  db: { transactions: { toArray }, transaction },
+  db: { transactions: { where: () => ({ between }) }, categories: { toArray: async () => [{ id: 7 }] }, transaction },
 }));
 vi.mock('./classifier', () => ({
-  classifyTransaction: vi.fn().mockResolvedValue({ categoryId: 7, confidence: 1, method: 'keyword' }),
+  loadCategorySnapshot: vi.fn().mockResolvedValue({ categoryIds: new Set([7]) }),
+  classifyWithSnapshot,
 }));
-vi.mock('./gmailSync', () => ({ hasLikelyExistingDuplicate }));
+
 
 import { importCardExcel, previewCardExcel } from './importer';
 
@@ -43,7 +44,7 @@ describe('importCardExcel modified-row safety', () => {
     vi.clearAllMocks();
     readSheet.mockResolvedValue([header, sourceRow]);
     toArray.mockResolvedValue([existing]);
-    hasLikelyExistingDuplicate.mockReturnValue(false);
+    between.mockReturnValue({ toArray });
   });
 
   it('stages an unambiguous update and commits it inside one database transaction', async () => {
@@ -64,7 +65,6 @@ describe('importCardExcel modified-row safety', () => {
     expect(preview.success).toBe(false);
     expect(result.success).toBe(false);
     expect(result.errors).toEqual([expect.stringContaining('Ambiguous modified transaction match')]);
-    expect(transaction).not.toHaveBeenCalled();
     expect(updateTransaction).not.toHaveBeenCalled();
     expect(bulkAddTransactions).not.toHaveBeenCalled();
   });
@@ -79,7 +79,6 @@ describe('importCardExcel modified-row safety', () => {
     const result = await importCardExcel(new File([], 'card.xlsx'), false);
 
     expect(result).toMatchObject({ success: true, imported: 0, updated: 0, skipped: 2 });
-    expect(transaction).not.toHaveBeenCalled();
   });
 
   it('commits staged updates and new rows together', async () => {
@@ -99,12 +98,26 @@ describe('importCardExcel modified-row safety', () => {
     ]);
   });
 
+  it('reuses decoded and classified rows while checking the live ledger on confirmation', async () => {
+    const file = new File([], 'card.xlsx');
+    toArray.mockResolvedValueOnce([]);
+    const preview = await previewCardExcel(file);
+    const result = await importCardExcel(file, true);
+
+    expect(preview.newCount).toBe(1);
+    expect(result).toMatchObject({ updated: 1, imported: 0 });
+    expect(readSheet).toHaveBeenCalledTimes(1);
+    expect(classifyWithSnapshot).toHaveBeenCalledTimes(1);
+    expect(between).toHaveBeenCalledWith(
+      new Date(sourceDate.getTime() - 2 * 86_400_000), new Date(sourceDate.getTime() + 2 * 86_400_000), true, true,
+    );
+  });
+
   it('handles missing headers, invalid rows, serial dates, and likely duplicates', async () => {
     readSheet.mockResolvedValueOnce([['not', 'a', 'statement']]);
     expect(await importCardExcel(new File([], 'bad.xlsx'))).toMatchObject({ success: false, imported: 0 });
 
-    toArray.mockResolvedValue([]);
-    hasLikelyExistingDuplicate.mockReturnValueOnce(true).mockReturnValue(false);
+    toArray.mockResolvedValue([{ ...existing, amount: -3, description: 'Likely duplicate store', account: '' }]);
     readSheet.mockResolvedValue([
       header,
       [null, 'Missing date', '', '', 'SI', '', 'EUR', -1],

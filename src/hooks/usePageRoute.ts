@@ -2,6 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Page } from '../components/Sidebar';
 
 export const PAGES: readonly Page[] = ['dashboard', 'transactions', 'budgets', 'savings', 'reports', 'comparison', 'categories', 'settings'];
+export const PAGE_LABELS: Record<Page, string> = {
+  dashboard: 'Dashboard',
+  transactions: 'Transactions',
+  budgets: 'Budgets',
+  savings: 'Savings',
+  reports: 'Reports',
+  comparison: 'Comparison',
+  categories: 'Categories',
+  settings: 'Settings',
+};
 const PAGE_SET = new Set<Page>(PAGES);
 
 function pageFromLocation(): Page {
@@ -38,9 +48,7 @@ export function usePageRoute() {
   }, [navigate]);
 
   useEffect(() => {
-    document.title = currentPage === 'dashboard'
-      ? 'SpendWise — Dashboard'
-      : `SpendWise — ${currentPage[0].toUpperCase()}${currentPage.slice(1)}`;
+    document.title = `SpendWise — ${PAGE_LABELS[currentPage]}`;
     if (firstRender.current) {
       firstRender.current = false;
       return;

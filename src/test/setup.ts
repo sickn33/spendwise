@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import 'fake-indexeddb/auto';
 import { cleanup } from '@testing-library/react';
 import { afterEach, beforeEach, vi } from 'vitest';
+import { invalidateQueryCache } from '../services/queryCache';
 
 // Cleanup after each test
 afterEach(() => {
@@ -48,7 +49,10 @@ Object.defineProperty(window, 'sessionStorage', {
   writable: true,
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  const { invalidateClassifierCache } = await vi.importActual<typeof import('../services/classifier')>('../services/classifier');
+  invalidateQueryCache();
+  invalidateClassifierCache();
   localStorage.clear();
   sessionStorage.clear();
   vi.mocked(localStorage.getItem).mockClear();

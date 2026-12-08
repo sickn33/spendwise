@@ -185,9 +185,13 @@ function parseSettings(value: unknown, fallbackDate: string): UserSettings | nul
 }
 
 export async function createBackupSnapshot(): Promise<BackupSnapshotV2> {
-  const [transactions, categories, budgets, quickAddPresets, savingsGoals, settings] = await Promise.all([
-    getTransactions(), getCategories(), getBudgets(), getQuickAddPresets(), getSavingsGoals(), getSettings(),
-  ]);
+  const [transactions, categories, budgets, quickAddPresets, savingsGoals, settings] = await db.transaction(
+    'r',
+    [db.transactions, db.categories, db.budgets, db.quickAddPresets, db.savingsGoals, db.settings],
+    () => Promise.all([
+      getTransactions(), getCategories(), getBudgets(), getQuickAddPresets(), getSavingsGoals(), getSettings(),
+    ]),
+  );
   return {
     version: BACKUP_VERSION,
     exportedAt: new Date().toISOString(),
@@ -198,6 +202,10 @@ export async function createBackupSnapshot(): Promise<BackupSnapshotV2> {
     savingsGoals,
     settings: settings ?? null,
   };
+}
+
+export function serializeBackup(payload: unknown): string {
+  return JSON.stringify(payload);
 }
 
 export function parseBackupText(rawText: string): BackupSnapshotV2 {
@@ -225,27 +233,32 @@ export function parseBackupText(rawText: string): BackupSnapshotV2 {
   uniqueIds(budgets, 'budgets');
   uniqueIds(quickAddPresets, 'quickAddPresets');
   uniqueIds(savingsGoals, 'savingsGoals');
-  const categoryIds = new Set(categories.map(category => category.id!));
+  const categoriesById = new Map(categories.map(category => [category.id!, category]));
   for (const category of categories) {
     if (category.parentId === category.id) throw new Error(`Category ${category.id} cannot be its own parent`);
-    if (category.parentId && !categoryIds.has(category.parentId)) throw new Error(`Category ${category.id} references missing parent ${category.parentId}`);
-    const visited = new Set<number>([category.id!]);
-    let parentId = category.parentId;
-    while (parentId) {
-      if (visited.has(parentId)) throw new Error(`Category hierarchy contains a cycle at ${parentId}`);
-      visited.add(parentId);
-      parentId = categories.find(candidate => candidate.id === parentId)?.parentId;
+    if (category.parentId && !categoriesById.has(category.parentId)) throw new Error(`Category ${category.id} references missing parent ${category.parentId}`);
+  }
+  const validated = new Set<number>();
+  for (const categoryId of categoriesById.keys()) {
+    if (validated.has(categoryId)) continue;
+    let id: number | undefined = categoryId;
+    const path = new Set<number>();
+    while (id !== undefined && !validated.has(id)) {
+      if (path.has(id)) throw new Error(`Category hierarchy contains a cycle at ${id}`);
+      path.add(id);
+      id = categoriesById.get(id)!.parentId;
     }
+    for (const id of path) validated.add(id);
   }
   for (const transaction of transactions) {
-    if (!categoryIds.has(transaction.categoryId)) throw new Error(`Transaction ${transaction.id} references missing category ${transaction.categoryId}`);
-    if (transaction.subcategoryId && !categoryIds.has(transaction.subcategoryId)) throw new Error(`Transaction ${transaction.id} references missing subcategory ${transaction.subcategoryId}`);
+    if (!categoriesById.has(transaction.categoryId)) throw new Error(`Transaction ${transaction.id} references missing category ${transaction.categoryId}`);
+    if (transaction.subcategoryId && !categoriesById.has(transaction.subcategoryId)) throw new Error(`Transaction ${transaction.id} references missing subcategory ${transaction.subcategoryId}`);
   }
-  for (const budget of budgets) if (!categoryIds.has(budget.categoryId)) throw new Error(`Budget ${budget.id} references missing category ${budget.categoryId}`);
-  for (const preset of quickAddPresets) if (!categoryIds.has(preset.categoryId)) throw new Error(`Quick-add preset ${preset.id} references missing category ${preset.categoryId}`);
+  for (const budget of budgets) if (!categoriesById.has(budget.categoryId)) throw new Error(`Budget ${budget.id} references missing category ${budget.categoryId}`);
+  for (const preset of quickAddPresets) if (!categoriesById.has(preset.categoryId)) throw new Error(`Quick-add preset ${preset.id} references missing category ${preset.categoryId}`);
   if (settings) {
     for (const categoryId of Object.keys(settings.categoryBudgets).map(Number)) {
-      if (!categoryIds.has(categoryId)) throw new Error(`Settings budget references missing category ${categoryId}`);
+      if (!categoriesById.has(categoryId)) throw new Error(`Settings budget references missing category ${categoryId}`);
     }
   }
 

@@ -8,7 +8,16 @@ import test from 'node:test';
 const scanner = join(import.meta.dirname, 'check-privacy.mjs');
 const prePushHook = join(import.meta.dirname, '..', '.githooks', 'pre-push');
 const privateEmail = ['person', 'private.test'].join('@');
-const noreplyEmail = ['184072420+sickn33', 'users.noreply.github.com'].join('@');
+const noreplyEmail = ['EXAMPLE_FIXTURE', 'users.noreply.github.com'].join('@');
+
+function fixtureRepo(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'spendwise-privacy-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  git(cwd, ['init', '--quiet']);
+  git(cwd, ['config', 'user.name', 'SpendWise Test']);
+  git(cwd, ['config', 'user.email', noreplyEmail]);
+  return cwd;
+}
 
 function git(cwd, args, env = {}) {
   return execFileSync('git', args, {
@@ -27,11 +36,61 @@ function scan(cwd, args, env = {}) {
   });
 }
 
-function commit(cwd, message) {
+function commit(cwd, message, env) {
   git(cwd, ['add', '--all']);
-  git(cwd, ['commit', '-m', message]);
+  git(cwd, ['commit', '-m', message], env);
   return git(cwd, ['rev-parse', 'HEAD']).trim();
 }
+
+test('fails closed and redacts the path when a tracked file cannot be read', t => {
+  const cwd = fixtureRepo(t);
+  const filename = `EXAMPLE_${privateEmail}.txt`;
+  const path = join(cwd, filename);
+  writeFileSync(path, 'synthetic fixture\n');
+  commit(cwd, 'track fixture');
+  rmSync(path);
+  mkdirSync(path);
+
+  const result = scan(cwd, []);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /\[redacted-email\]: unable to inspect tracked file/u);
+  assert.ok(!result.stderr.includes(privateEmail));
+});
+
+test('allows example.com in files but rejects it in Git identity metadata', t => {
+  const cwd = fixtureRepo(t);
+  const exampleEmail = ['EXAMPLE_FIXTURE', 'example.com'].join('@');
+  const identity = { GIT_AUTHOR_EMAIL: noreplyEmail, GIT_COMMITTER_EMAIL: noreplyEmail };
+  writeFileSync(join(cwd, 'fixture.txt'), `Contact fixture: ${exampleEmail}\n`);
+  const base = commit(cwd, 'track synthetic contact', identity);
+  git(cwd, ['tag', '-a', 'v-clean', '-m', 'clean metadata'], identity);
+  const clean = scan(cwd, ['--check-config', '--check-identity', '--check-tag', 'v-clean'], identity);
+  assert.equal(clean.status, 0, clean.stderr);
+
+  for (const [variable, role] of [['GIT_AUTHOR_EMAIL', 'author'], ['GIT_COMMITTER_EMAIL', 'committer']]) {
+    const invalidIdentity = { ...identity, [variable]: exampleEmail };
+    const effective = scan(cwd, ['--check-identity'], invalidIdentity);
+    assert.equal(effective.status, 1);
+    assert.match(effective.stderr, new RegExp(`effective ${role} email must use a GitHub noreply address`, 'u'));
+    assert.ok(!effective.stderr.includes(exampleEmail));
+
+    writeFileSync(join(cwd, 'fixture.txt'), `${role} fixture: ${exampleEmail}\n`);
+    const ref = commit(cwd, `example ${role}`, invalidIdentity);
+    const historical = scan(cwd, ['--check-commit', ref]);
+    assert.equal(historical.status, 1);
+    assert.match(historical.stderr, /author and committer emails must use GitHub noreply addresses/u);
+    assert.ok(!historical.stderr.includes(exampleEmail));
+  }
+
+  git(cwd, ['tag', '-a', 'v-example', '-m', 'invalid tagger metadata', base], {
+    ...identity,
+    GIT_COMMITTER_EMAIL: exampleEmail,
+  });
+  const annotated = scan(cwd, ['--check-tag', 'refs/tags/v-example']);
+  assert.equal(annotated.status, 1);
+  assert.match(annotated.stderr, /tagger email must use a GitHub noreply address/u);
+  assert.ok(!annotated.stderr.includes(exampleEmail));
+});
 
 test('blocks identities, historical trees, filenames, logs, and annotated tags', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'spendwise-privacy-'));

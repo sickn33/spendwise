@@ -24,6 +24,10 @@ import {
   classifyTransaction,
   clearMerchantCache,
   getSuggestions,
+  initializeClassifier,
+  invalidateClassifierCache,
+  loadCategorySnapshot,
+  classifyWithSnapshot,
   learnFromCorrection,
 } from './classifier';
 
@@ -54,6 +58,19 @@ describe('classifier', () => {
     await expect(classifyTransaction('Unknown source', '', 100)).resolves.toMatchObject({ categoryId: 3, method: 'default' });
   });
 
+  it('loads category keywords once for a batch and prioritizes them over remembered merchants', async () => {
+    await initializeClassifier();
+    learnFromCorrection('EXAMPLE SHOP ROME', 3);
+    const snapshot = await loadCategorySnapshot();
+
+    expect(classifyWithSnapshot(snapshot, 'EXAMPLE SHOP ROME coffee', '', -1)).toMatchObject({ categoryId: 2, method: 'keyword' });
+    expect(classifyWithSnapshot(snapshot, 'EXAMPLE SHOP ROME', '', -1)).toMatchObject({ categoryId: 3, method: 'merchant' });
+    expect(databaseMocks.getCategories).toHaveBeenCalledTimes(1);
+
+    invalidateClassifierCache();
+    expect(classifyWithSnapshot(snapshot, 'EXAMPLE SHOP ROME', '', -1)).toMatchObject({ categoryId: 1, method: 'default' });
+  });
+
   it('builds history mappings and returns bounded unique suggestions', async () => {
     databaseMocks.toArray.mockResolvedValue([
       { description: 'Corner Coffee', categoryId: 2, date: new Date(2026, 0, 2) },
@@ -62,7 +79,10 @@ describe('classifier', () => {
     ]);
 
     await buildMerchantCacheFromHistory();
-    await expect(classifyTransaction('Corner Coffee', '', -5)).resolves.toMatchObject({ categoryId: 2, method: 'merchant' });
+    expect(databaseMocks.toArray).not.toHaveBeenCalled();
+    await expect(classifyTransaction('Corner Coffee', '', -5)).resolves.toMatchObject({ categoryId: 2, method: 'keyword' });
+    await expect(classifyTransaction('Corner None', '', -5)).resolves.toMatchObject({ categoryId: 1, method: 'default' });
+    expect(databaseMocks.toArray).toHaveBeenCalledTimes(1);
     await expect(getSuggestions('co')).resolves.toEqual([
       { description: 'Corner Coffee', categoryId: 2 },
       { description: 'Coffee Roaster', categoryId: 2 },

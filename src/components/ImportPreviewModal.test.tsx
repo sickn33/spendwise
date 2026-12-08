@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ImportPreviewModal } from './ImportPreviewModal';
+import { formatCurrency, formatSignedAmount } from '../utils/money';
 
 describe('ImportPreviewModal', () => {
   it('confirms whether modified rows should be updated', () => {
@@ -59,6 +60,43 @@ describe('ImportPreviewModal', () => {
     expect(enabledButton).toBeEnabled();
     fireEvent.click(enabledButton);
     expect(onConfirm).toHaveBeenCalledWith(true);
-    expect(screen.getByText('+20.00 €')).toBeInTheDocument();
+    expect(screen.getByText(formatSignedAmount(20))).toBeInTheDocument();
   });
+  it('filters statuses, paginates all rows, and displays before and after values for updates', () => {
+    const date = new Date(2026, 0, 2);
+    const item = { date, description: 'Imported coffee', details: '', amount: -20, currency: 'EUR', account: '', categoryId: 1 };
+    const existing = {
+      ...item, id: 7, amount: -15, details: 'Old note', createdAt: date, updatedAt: date,
+      tags: [], isRecurring: false, isContabilized: false
+    };
+    render(<ImportPreviewModal
+      importing={false}
+      onCancel={() => {}}
+      onConfirm={() => {}}
+      existingTransactions={new Map([[7, existing]])}
+      preview={{
+        success: true, newCount: 50, modifiedCount: 1, duplicateCount: 1, errors: [],
+        items: [
+          ...Array.from({ length: 50 }, (_, index) => ({ ...item, status: 'new' as const, description: `New row ${index + 1}` })),
+          { ...item, status: 'modified', existingId: 7 },
+          { ...item, status: 'duplicate', description: 'Duplicate coffee' }
+        ]
+      }}
+    />);
+
+    expect(screen.getByText('New row 50')).toBeInTheDocument();
+    expect(screen.queryByText('Imported coffee')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(screen.getByRole('status')).toHaveTextContent('Page 2 of 2');
+    expect(screen.getByText('Duplicate coffee')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Will update (1)' }));
+    expect(screen.getByRole('button', { name: 'Will update (1)' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByText('Duplicate coffee')).not.toBeInTheDocument();
+    const summary = screen.getByText('View changes');
+    summary.parentElement?.setAttribute('open', '');
+    expect(screen.getByText(`Before: ${formatCurrency(-15)}`)).toBeVisible();
+    expect(screen.getByText(`After: ${formatCurrency(-20)}`)).toBeVisible();
+    expect(screen.getByText('Before: Old note')).toBeVisible();
+  });
+
 });

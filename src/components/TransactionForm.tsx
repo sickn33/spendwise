@@ -9,7 +9,7 @@ import { Dialog } from './Dialog';
 interface TransactionFormProps {
     transaction?: Transaction;
     onClose: () => void;
-    onSave: () => void;
+    onSave?: () => void;
 }
 
 export const TransactionForm = memo(function TransactionForm({ transaction, onClose, onSave }: TransactionFormProps) {
@@ -21,9 +21,11 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
     const [categoryId, setCategoryId] = useState<number | null>(null);
     const [isRecurring, setIsRecurring] = useState(false);
     const [isExpense, setIsExpense] = useState(true);
-    const [showCategoryPicker, setShowCategoryPicker] = useState(false);
     const [saving, setSaving] = useState(false);
-    const [formError, setFormError] = useState('');
+    const [fieldError, setFieldError] = useState<{ field: 'amount' | 'description' | 'date' | 'category'; message: string } | null>(null);
+    const [saveError, setSaveError] = useState('');
+    const manualCategory = useRef(false);
+    const suggestionRevision = useRef(0);
     const amountInputRef = useRef<HTMLInputElement>(null);
 
     const loadCategories = useCallback(async () => {
@@ -33,12 +35,17 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
         // Set default category if not editing
         if (!transaction) {
             const defaultCat = cats.find(c => c.name === 'Other expenses');
-            if (defaultCat?.id) setCategoryId(current => current ?? defaultCat.id!);
+            const defaultId = defaultCat?.id;
+            if (defaultId && !manualCategory.current) setCategoryId(current => current ?? defaultId);
         }
     }, [transaction]);
 
     useEffect(() => {
-        loadCategories();
+        manualCategory.current = false;
+        void loadCategories().catch(error => {
+            console.error('Error loading categories:', error);
+            setSaveError('Categories could not be loaded.');
+        });
         if (transaction) {
             setAmount(Math.abs(transaction.amount).toString());
             setDescription(transaction.description);
@@ -48,18 +55,28 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
             setIsRecurring(transaction.isRecurring);
             setIsExpense(transaction.amount < 0);
         }
+        return () => { suggestionRevision.current += 1; };
     }, [transaction, loadCategories]);
 
     async function handleDescriptionBlur() {
-        if (description && !transaction) {
+        if (!description.trim() || transaction || manualCategory.current) return;
+        const revision = ++suggestionRevision.current;
+        try {
             const classification = await classifyTransaction(description, details, isExpense ? -1 : 1);
-            if (classification.confidence > 0.5) {
+            if (revision !== suggestionRevision.current || manualCategory.current) return;
+            if (classification.confidence > 0.5 && categories.some(
+                category => category.id === classification.categoryId && category.isIncome === !isExpense
+            )) {
                 setCategoryId(classification.categoryId);
             }
+        } catch (error) {
+            console.error('Error suggesting a category:', error);
         }
     }
 
     function handleTypeChange(expense: boolean) {
+        if (expense === isExpense) return;
+        suggestionRevision.current += 1;
         setIsExpense(expense);
         const selectedIsCompatible = categories.some(
             category => category.id === categoryId && category.isIncome === !expense
@@ -72,24 +89,31 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
 
     async function handleSubmit(e: React.FormEvent) {
         e.preventDefault();
+        if (saving) return;
+        setSaveError('');
         const normalizedAmount = amount.trim().replace(',', '.');
         const parsedAmount = Number(normalizedAmount);
         const parsedDate = parseISO(date);
         if (!/^\d+(?:\.\d{1,2})?$/.test(normalizedAmount) || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-            setFormError('Enter an amount greater than zero with at most two decimal places.');
+            setFieldError({ field: 'amount', message: 'Enter an amount greater than zero with at most two decimal places.' });
             return;
         }
-        if (!description.trim() || !categoryId) {
-            setFormError('Description and category are required.');
+        if (!description.trim()) {
+            setFieldError({ field: 'description', message: 'Enter a description.' });
             return;
         }
         if (!isValid(parsedDate)) {
-            setFormError('Enter a valid transaction date.');
+            setFieldError({ field: 'date', message: 'Enter a valid transaction date.' });
+            return;
+        }
+
+        if (!categoryId || !availableCategories.some(category => category.id === categoryId)) {
+            setFieldError({ field: 'category', message: 'Select a category.' });
             return;
         }
 
         setSaving(true);
-        setFormError('');
+        setFieldError(null);
         try {
             const finalAmount = isExpense ? -Math.abs(parsedAmount) : Math.abs(parsedAmount);
 
@@ -122,19 +146,24 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                 learnFromCorrection(description.trim(), categoryId);
             }
 
-            onSave();
+            onSave?.();
             onClose();
         } catch (error) {
             console.error('Error saving transaction:', error);
-            setFormError('The transaction could not be saved. Please try again.');
+            setSaveError('The transaction could not be saved. Please try again.');
         } finally {
             setSaving(false);
         }
     }
 
-    const selectedCategory = categories.find(c => c.id === categoryId);
-    const expenseCategories = categories.filter(c => !c.isIncome);
-    const incomeCategories = categories.filter(c => c.isIncome);
+    const availableCategories = categories.filter(category =>
+        category.isIncome === !isExpense
+        || (transaction && category.id === transaction.categoryId && isExpense === (transaction.amount < 0))
+    );
+    const fieldAttributes = (field: NonNullable<typeof fieldError>['field']) => ({
+        'aria-invalid': fieldError?.field === field || undefined,
+        'aria-describedby': fieldError?.field === field ? 'transaction-form-error' : undefined,
+    });
 
     return (
         <Dialog titleId="transaction-dialog-title" onClose={onClose} busy={saving} initialFocusRef={amountInputRef} className="max-w-[28rem] bg-paper structural-border shadow-none">
@@ -146,6 +175,7 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                     <button 
                         className="btn btn-ghost btn-icon structural-border border-0" 
                         onClick={onClose}
+                        disabled={saving}
                         title="Close"
                         aria-label="Close"
                     >
@@ -153,10 +183,10 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                     </button>
                 </div>
 
-                <form onSubmit={handleSubmit}>
+                <form onSubmit={handleSubmit} noValidate>
                     <div className="p-md space-y-md">
                         {/* Transaction Type Toggle */}
-                        <div className="grid grid-cols-2 gap-px bg-border border border-border">
+                        <div className="transaction-type-toggle grid grid-cols-2 gap-px border">
                             <button
                                 type="button"
                                 className={`p-sm text-center font-mono uppercase text-xs tracking-wider transition-colors ${isExpense ? 'bg-ink text-paper' : 'bg-paper text-text hover:bg-concrete'}`}
@@ -181,20 +211,18 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                                 Amount
                             </label>
                             <div className="relative">
-                                <span className="absolute left-sm top-1/2 -translate-y-1/2 font-mono text-lg text-muted/50">€</span>
+                                <span className="absolute left-sm top-1/2 -translate-y-1/2 font-mono text-lg text-muted">€</span>
                                 <input
                                     ref={amountInputRef}
                                     type="text"
                                     id="transaction-amount"
                                     inputMode="decimal"
-                                    className="w-full bg-paper text-ink border border-border p-sm pl-8 font-mono text-xl focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink placeholder:text-muted/50"
+                                    className="w-full bg-paper text-ink border border-border p-sm pl-8 font-mono text-xl focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink placeholder:text-muted"
                                     placeholder="0.00"
                                     value={amount}
                                     onChange={e => setAmount(e.target.value)}
                                     required
-                                    aria-invalid={formError ? true : undefined}
-                                    aria-describedby={formError ? 'transaction-form-error' : undefined}
-                                    autoFocus
+                                    {...fieldAttributes('amount')}
                                 />
                             </div>
                         </div>
@@ -207,12 +235,16 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                             <input
                                 type="text"
                                 id="transaction-description"
-                                className="w-full bg-paper text-ink border border-border p-sm font-mono text-sm focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink placeholder:text-muted/50"
+                                className="w-full bg-paper text-ink border border-border p-sm font-mono text-sm focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink placeholder:text-muted"
                                 placeholder="e.g. Grocery shopping"
                                 value={description}
-                                onChange={e => setDescription(e.target.value)}
+                                onChange={e => {
+                                    suggestionRevision.current += 1;
+                                    setDescription(e.target.value);
+                                }}
                                 onBlur={handleDescriptionBlur}
                                 required
+                                {...fieldAttributes('description')}
                             />
                         </div>
 
@@ -228,57 +260,32 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                                 value={date}
                                 onChange={e => setDate(e.target.value)}
                                 required
+                                {...fieldAttributes('date')}
                             />
                         </div>
 
                         {/* Category */}
                         <div>
-                            <span id="transaction-category-label" className="text-tiny font-mono uppercase text-muted mb-xs block">
+                            <label htmlFor="transaction-category" className="text-tiny font-mono uppercase text-muted mb-xs block">
                                 Category
-                            </span>
-                            <button
-                                type="button"
-                                className={`w-full text-left bg-paper text-ink border border-border p-sm font-mono text-sm flex items-center justify-between ${showCategoryPicker ? 'border-ink ring-1 ring-ink' : ''}`}
-                                onClick={() => setShowCategoryPicker(!showCategoryPicker)}
-                                title="Select category"
-                                aria-labelledby="transaction-category-label"
-                                aria-haspopup="listbox"
-                                aria-expanded={showCategoryPicker}
-                                aria-controls="transaction-category-options"
+                            </label>
+                            <select
+                                id="transaction-category"
+                                className="w-full bg-paper text-ink border border-border p-sm font-mono text-sm focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink"
+                                value={categoryId ?? ''}
+                                onChange={event => {
+                                    manualCategory.current = true;
+                                    suggestionRevision.current += 1;
+                                    setCategoryId(Number(event.target.value) || null);
+                                }}
+                                required
+                                {...fieldAttributes('category')}
                             >
-                                    {selectedCategory ? (
-                                        <span className="flex items-center gap-2">
-                                            <span>{selectedCategory.icon}</span>
-                                            <span className="uppercase">{selectedCategory.name}</span>
-                                        </span>
-                                    ) : (
-                                        <span className="text-muted uppercase">SELECT CATEGORY</span>
-                                    )}
-                                </button>
-
-                            {showCategoryPicker && (
-                                <div id="transaction-category-options" role="listbox" className="mt-xs border border-border max-h-48 overflow-y-auto grid grid-cols-2 gap-px bg-border">
-                                    {(isExpense ? expenseCategories : incomeCategories).map(cat => (
-                                        <button
-                                            key={cat.id}
-                                            type="button"
-                                            className={`p-sm text-left bg-paper text-ink hover:bg-concrete flex items-center gap-2 transition-colors ${categoryId === cat.id ? 'bg-concrete' : ''}`}
-                                            onClick={() => {
-                                                setCategoryId(cat.id!);
-                                                setShowCategoryPicker(false);
-                                            }}
-                                            title={`Select ${cat.name}`}
-                                            role="option"
-                                            aria-selected={categoryId === cat.id}
-                                        >
-                                            <span>{cat.icon}</span>
-                                            <span className="font-mono text-xs uppercase truncate">
-                                                {cat.name}
-                                            </span>
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
+                                <option value="" disabled>Select category</option>
+                                {availableCategories.map(category => (
+                                    <option key={category.id} value={category.id}>{category.name}</option>
+                                ))}
+                            </select>
                         </div>
 
                         {/* Details (optional) */}
@@ -292,7 +299,10 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                                 className="w-full bg-paper text-ink border border-border p-sm font-mono text-sm focus:outline-none focus:border-ink focus:ring-1 focus:ring-ink placeholder:text-muted"
                                 placeholder="..."
                                 value={details}
-                                onChange={e => setDetails(e.target.value)}
+                                onChange={e => {
+                                    suggestionRevision.current += 1;
+                                    setDetails(e.target.value);
+                                }}
                             />
                         </div>
 
@@ -310,11 +320,12 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                             </label>
                         </div>
 
-                        {formError && (
+                        {fieldError && (
                             <p id="transaction-form-error" role="alert" className="text-xs text-danger font-mono">
-                                {formError}
+                                {fieldError.message}
                             </p>
                         )}
+                        {saveError && <p role="alert" className="text-xs text-danger font-mono">{saveError}</p>}
                     </div>
 
                     <div className="p-md border-t border-border flex justify-end gap-sm bg-concrete/20">
@@ -322,6 +333,7 @@ export const TransactionForm = memo(function TransactionForm({ transaction, onCl
                             type="button" 
                             className="btn btn-secondary text-xs uppercase tracking-wider" 
                             onClick={onClose}
+                            disabled={saving}
                         >
                             Cancel
                         </button>

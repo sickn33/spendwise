@@ -47,11 +47,65 @@ test('deep links, theme persistence, and transaction dialog keyboard behavior wo
 
   const trigger = page.locator('button.fab');
   await trigger.focus();
-  await page.keyboard.press('n');
+  await page.keyboard.press('Alt+n');
   const dialog = page.getByRole('dialog', { name: 'NEW TRANSACTION' });
   await expect(dialog).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Amount' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+test('modifier shortcuts navigate to every page and focus ledger search', async ({ page }) => {
+  await page.goto('./?page=settings');
+  await expect(page.getByRole('heading', { name: 'SYSTEM SETTINGS' })).toBeVisible();
+
+  for (const [index, [label, heading, query]] of pages.entries()) {
+    await page.keyboard.press(`Alt+${index + 1}`);
+    await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible();
+    await expect(page).toHaveURL(url => url.search === query);
+    await expect(page.getByRole('link', { name: label, exact: true })).toHaveAttribute('aria-current', 'page');
+  }
+
+  await page.keyboard.press('Alt+/');
+  await expect(page).toHaveURL(url => url.search === '?page=transactions');
+  await expect(page.getByRole('searchbox', { name: 'Search', exact: true })).toBeFocused();
+});
+
+test('single-key shortcuts require opt-in, persist, and leave input typing alone', async ({ page }) => {
+  await page.goto('./');
+  const trigger = page.locator('button.fab');
+  const transaction = page.getByRole('dialog', { name: 'NEW TRANSACTION' });
+  const helpButton = page.getByRole('button', { name: 'Keyboard shortcuts' });
+  const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
+  const optIn = help.getByRole('checkbox', { name: /enable single-key shortcuts/i });
+
+  await trigger.focus();
+  await page.keyboard.press('n');
+  await expect(transaction).toBeHidden();
+
+  await helpButton.click();
+  await expect(optIn).not.toBeChecked();
+  await optIn.check();
+  await page.keyboard.press('Escape');
+  await expect(help).toBeHidden();
+  await page.reload();
+  await helpButton.click();
+  await expect(optIn).toBeChecked();
+  await page.keyboard.press('Escape');
+
+  await trigger.focus();
+  await page.keyboard.press('n');
+  await expect(transaction).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(transaction).toBeHidden();
+
+  await page.keyboard.press('/');
+  const search = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await expect(search).toBeFocused();
+  await search.pressSequentially('n/?');
+  await expect(search).toHaveValue('n/?');
+  await expect(search).toBeFocused();
+  await expect(transaction).toBeHidden();
+  await expect(help).toBeHidden();
 });

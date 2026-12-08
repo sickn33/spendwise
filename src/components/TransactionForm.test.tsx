@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { TransactionForm } from './TransactionForm';
 import { getCategories, addTransaction } from '../db/database';
@@ -20,13 +20,14 @@ vi.mock('../services/classifier', () => ({
 const mockCategories = [
     { id: 1, name: 'Alimentari', icon: '🛒', isIncome: false, color: '#FF5733' },
     { id: 2, name: 'Stipendio', icon: '💰', isIncome: true, color: '#33FF57' },
+    { id: 3, name: 'Transport', icon: '🚆', isIncome: false, color: '#304880' },
 ];
 
 describe('TransactionForm Component', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         vi.mocked(getCategories).mockResolvedValue(mockCategories);
-        vi.mocked(classifyTransaction).mockResolvedValue({ categoryId: 1, confidence: 0.8 });
+        vi.mocked(classifyTransaction).mockResolvedValue({ categoryId: 1, confidence: 0.8, method: 'keyword' });
     });
 
     it('renders the form as a data entry sheet', async () => {
@@ -37,7 +38,7 @@ describe('TransactionForm Component', () => {
         });
 
         // Check for technical labels
-        expect(screen.getByText('Amount')).toBeInTheDocument();
+        expect(screen.getByLabelText('Amount')).toHaveFocus();
         expect(screen.getByText('Description')).toBeInTheDocument();
         expect(screen.getByText('Date')).toBeInTheDocument();
         
@@ -73,9 +74,8 @@ describe('TransactionForm Component', () => {
         fireEvent.change(screen.getByPlaceholderText('e.g. Grocery shopping'), { target: { value: 'Grocery purchase' } });
         
         // Select category
-        const categoryBtn = screen.getByTitle('Select category');
-        fireEvent.click(categoryBtn);
-        fireEvent.click(screen.getByText('Alimentari'));
+        await screen.findByRole('option', { name: 'Alimentari' });
+        fireEvent.change(screen.getByRole('combobox', { name: 'Category' }), { target: { value: '1' } });
         
         // Submit
         const saveBtn = screen.getByText('SAVE');
@@ -100,7 +100,51 @@ describe('TransactionForm Component', () => {
         fireEvent.submit(screen.getByText('SAVE').closest('form') as HTMLFormElement);
 
         expect(screen.getByRole('alert')).toHaveTextContent('greater than zero');
+        expect(screen.getByLabelText('Amount')).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.getByLabelText('Amount')).toHaveAccessibleDescription(/greater than zero/);
+        expect(screen.getByLabelText('Description')).not.toHaveAttribute('aria-invalid');
         expect(addTransaction).not.toHaveBeenCalled();
+    });
+
+    it('associates missing-field errors with their corresponding controls', async () => {
+        render(<TransactionForm onClose={() => {}} onSave={() => {}} />);
+        await screen.findByRole('option', { name: 'Alimentari' });
+        fireEvent.change(screen.getByLabelText('Amount'), { target: { value: '5' } });
+        const save = screen.getByRole('button', { name: 'SAVE' });
+
+        fireEvent.click(save);
+        const description = screen.getByLabelText('Description');
+        expect(description).toHaveAccessibleDescription('Enter a description.');
+        fireEvent.change(description, { target: { value: 'Lunch' } });
+
+        const date = screen.getByLabelText('Date');
+        const originalDate = (date as HTMLInputElement).value;
+        fireEvent.change(date, { target: { value: '' } });
+        fireEvent.click(save);
+        expect(date).toHaveAccessibleDescription('Enter a valid transaction date.');
+        fireEvent.change(date, { target: { value: originalDate } });
+
+        fireEvent.click(save);
+        expect(screen.getByRole('combobox', { name: 'Category' })).toHaveAccessibleDescription('Select a category.');
+        expect(screen.getByLabelText('Amount')).not.toHaveAttribute('aria-invalid');
+    });
+
+    it('keeps a manual category when a slower suggestion arrives', async () => {
+        let resolveSuggestion!: (result: Awaited<ReturnType<typeof classifyTransaction>>) => void;
+        vi.mocked(classifyTransaction).mockReturnValueOnce(new Promise(resolve => { resolveSuggestion = resolve; }));
+        render(<TransactionForm onClose={() => {}} onSave={() => {}} />);
+        await screen.findByRole('option', { name: 'Transport' });
+
+        const description = screen.getByLabelText('Description');
+        fireEvent.change(description, { target: { value: 'Train' } });
+        fireEvent.blur(description);
+        const category = screen.getByRole('combobox', { name: 'Category' });
+        fireEvent.change(category, { target: { value: '3' } });
+        await act(async () => resolveSuggestion({ categoryId: 1, confidence: 0.9, method: 'keyword' }));
+
+        expect(category).toHaveValue('3');
+        fireEvent.blur(description);
+        expect(classifyTransaction).toHaveBeenCalledTimes(1);
     });
 
     it('switches to a compatible income category and saves positive amounts', async () => {

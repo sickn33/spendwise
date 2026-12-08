@@ -1,14 +1,59 @@
-import { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react';
-import { getCategories, getTransactions } from '../db/database';
-import { getMonthlyStats, getCategoryBreakdown, getDailyAverageSpending } from '../services/analytics';
-import type { Transaction, Category, MonthlyStats, ChartDataPoint } from '../types';
+import '../services/chartConfig';
+import { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, memo } from 'react';
+import { getDashboardBundle } from '../services/analytics';
+import { hrefForPage } from '../hooks/usePageRoute';
+import { formatCurrency, formatSignedAmount, subtractAmounts } from '../utils/money';
+import type { TimeSeriesDataPoint } from '../types';
 import { Doughnut, Line } from 'react-chartjs-2';
-import { Chart as ChartJS, ArcElement, Tooltip, Legend, CategoryScale, LinearScale, PointElement, LineElement, Filler } from 'chart.js';
-import { format, startOfMonth, endOfMonth, subMonths, addMonths, eachMonthOfInterval, isAfter } from 'date-fns';
+import { Chart as ChartJS, ArcElement, Tooltip, Legend, CategoryScale, LinearScale, PointElement, LineElement, Filler, type ChartOptions } from 'chart.js';
+import { format, startOfMonth, subMonths, addMonths, isAfter, parseISO } from 'date-fns';
 import { enUS } from 'date-fns/locale';
 import { TrendingUp, TrendingDown, CreditCard, PiggyBank, ChevronLeft, ChevronRight } from 'lucide-react';
 
 ChartJS.register(ArcElement, Tooltip, Legend, CategoryScale, LinearScale, PointElement, LineElement, Filler);
+
+function subscribeToTheme(onChange: () => void) {
+    const observer = new MutationObserver(onChange);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+}
+
+// Share the chart theme with the other analytics views.
+// eslint-disable-next-line react-refresh/only-export-components
+export function useChartColors() {
+    const theme = useSyncExternalStore(subscribeToTheme, () => document.documentElement.dataset.theme);
+    return useMemo(() => {
+        const styles = getComputedStyle(document.documentElement);
+        return {
+            ticks: styles.getPropertyValue('--text-muted').trim() || (theme === 'light' ? '#2c2c2c' : '#a0a0b0'),
+            grid: styles.getPropertyValue('--border-structural').trim() || (theme === 'light' ? '#d1d1d1' : '#383842')
+        };
+    }, [theme]);
+}
+
+export function TrendDataTable({ points }: { points: TimeSeriesDataPoint[] }) {
+    return (
+        <details className="mt-md">
+            <summary className="cursor-pointer">View trend data</summary>
+            <table className="w-full">
+                <caption className="sr-only">Monthly spending trend</caption>
+                <thead>
+                    <tr><th scope="col" className="text-left">Month</th><th scope="col" className="text-right">Expenses</th></tr>
+                </thead>
+                <tbody>
+                    {points.map(point => (
+                        <tr key={point.date}>
+                            <th scope="row" className="text-left">{format(parseISO(point.date), 'MMMM yyyy', { locale: enUS })}</th>
+                            <td className="text-right">{formatCurrency(point.value)}</td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </details>
+    );
+}
+
+const RECENT_LIMIT = 15;
 
 interface DashboardProps {
     onAddTransaction: () => void;
@@ -17,13 +62,7 @@ interface DashboardProps {
 
 export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrigger = 0 }: DashboardProps) {
     const [selectedMonth, setSelectedMonth] = useState<Date>(new Date());
-    const [monthlyStats, setMonthlyStats] = useState<MonthlyStats | null>(null);
-    const [lastMonthStats, setLastMonthStats] = useState<MonthlyStats | null>(null);
-    const [categoryBreakdown, setCategoryBreakdown] = useState<ChartDataPoint[]>([]);
-    const [recentTransactions, setRecentTransactions] = useState<Transaction[]>([]);
-    const [categories, setCategories] = useState<Category[]>([]);
-    const [dailyAverage, setDailyAverage] = useState<number>(0);
-    const [trendData, setTrendData] = useState<{ labels: string[]; values: number[] }>({ labels: [], values: [] });
+    const [bundle, setBundle] = useState<Awaited<ReturnType<typeof getDashboardBundle>> | null>(null);
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState<string | null>(null);
     const requestSequence = useRef(0);
@@ -33,48 +72,8 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
         try {
             setLoading(true);
             setLoadError(null);
-            const startOfSelectedMonth = startOfMonth(selectedMonth);
-            const endOfSelectedMonth = endOfMonth(selectedMonth);
-            const previousMonth = subMonths(selectedMonth, 1);
-            const months = eachMonthOfInterval({
-                start: subMonths(selectedMonth, 5),
-                end: selectedMonth
-            });
-
-            // Load all data in parallel
-            const [
-                currentStats,
-                prevStats,
-                breakdown,
-                cats,
-                avgDaily,
-                monthTransactions,
-                trendStats
-            ] = await Promise.all([
-                getMonthlyStats(selectedMonth),
-                getMonthlyStats(previousMonth),
-                getCategoryBreakdown(startOfSelectedMonth, endOfSelectedMonth),
-                getCategories(),
-                getDailyAverageSpending(),
-                getTransactions({
-                    dateFrom: startOfSelectedMonth,
-                    dateTo: endOfSelectedMonth
-                }),
-                Promise.all(months.map(month => getMonthlyStats(month)))
-            ]);
-
-            if (requestId !== requestSequence.current) return;
-
-            setMonthlyStats(currentStats);
-            setLastMonthStats(prevStats);
-            setCategoryBreakdown(breakdown);
-            setRecentTransactions(monthTransactions);
-            setCategories(cats);
-            setDailyAverage(avgDaily);
-            setTrendData({
-                labels: months.map(month => format(month, 'MMM', { locale: enUS })),
-                values: trendStats.map(stats => stats.totalExpenses)
-            });
+            const result = await getDashboardBundle(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1);
+            if (requestId === requestSequence.current) setBundle(result);
         } catch (error) {
             if (requestId !== requestSequence.current) return;
             console.error('Error loading dashboard:', error);
@@ -108,73 +107,66 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
 
     const isCurrentMonth = format(selectedMonth, 'yyyy-MM') === format(new Date(), 'yyyy-MM');
 
+    const { ticks, grid } = useChartColors();
     const categoryMap = useMemo(
-        () => new Map(categories.map(c => [c.id!, c])),
-        [categories]
+        () => new Map(bundle?.categories.map(category => [category.id, category])),
+        [bundle]
     );
 
-    const expenseChange = monthlyStats && lastMonthStats && lastMonthStats.totalExpenses > 0
-        ? ((monthlyStats.totalExpenses - lastMonthStats.totalExpenses) / lastMonthStats.totalExpenses * 100)
-        : 0;
-
-    const incomeChange = monthlyStats && lastMonthStats && lastMonthStats.totalIncome > 0
-        ? ((monthlyStats.totalIncome - lastMonthStats.totalIncome) / lastMonthStats.totalIncome * 100)
-        : 0;
-
-
     const lineData = useMemo(() => ({
-        labels: trendData.labels,
+        labels: bundle?.monthlyTrend.map(point => format(parseISO(point.date), 'MMM', { locale: enUS })) ?? [],
         datasets: [{
             label: 'Expenses',
-            data: trendData.values,
+            data: bundle?.monthlyTrend.map(point => point.value) ?? [],
             borderColor: '#6366f1',
             backgroundColor: 'rgba(99, 102, 241, 0.1)',
             fill: true,
             tension: 0.4,
-            pointRadius: 4,
-            pointBackgroundColor: '#6366f1'
+            pointRadius: 4
         }]
-    }), [trendData]);
+    }), [bundle]);
 
-    const chartOptions = useMemo(() => ({
+    const doughnutData = useMemo(() => ({
+        labels: bundle?.categoryBreakdown.map(category => category.label) ?? [],
+        datasets: [{
+            data: bundle?.categoryBreakdown.map(category => category.value) ?? [],
+            backgroundColor: bundle?.categoryBreakdown.map(category => category.color) ?? [],
+            borderWidth: 0
+        }]
+    }), [bundle]);
+
+    const doughnutOptions = useMemo<ChartOptions<'doughnut'>>(() => ({
+        cutout: '70%',
+        animation: false,
+        plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: item => `${item.label}: ${formatCurrency(item.parsed)}` } }
+        }
+    }), []);
+
+    const lineOptions = useMemo<ChartOptions<'line'>>(() => ({
         responsive: true,
         maintainAspectRatio: false,
         animation: false,
         plugins: {
-            legend: {
-                display: false
-            }
-        }
-    }), []);
-
-    const lineOptions = useMemo(() => ({
-        ...chartOptions,
+            legend: { display: false },
+            tooltip: { callbacks: { label: item => `${item.dataset.label}: ${formatCurrency(item.parsed.y ?? 0)}` } }
+        },
         scales: {
-            x: {
-                grid: { color: 'rgba(255,255,255,0.05)' },
-                ticks: { color: '#a0a0b0' }
-            },
-            y: {
-                grid: { color: 'rgba(255,255,255,0.05)' },
-                ticks: {
-                    color: '#a0a0b0',
-                    callback: (value: number) => `€${value}`
-                }
-            }
+            x: { grid: { display: false }, ticks: { color: ticks } },
+            y: { grid: { color: grid }, ticks: { color: ticks, callback: value => formatCurrency(Number(value)) } }
         }
-    }), [chartOptions]);
+    }), [ticks, grid]);
 
-    if (loading) {
-        return (
-            <div className="loading">
-                <div className="spinner"></div>
-            </div>
-        );
-    }
-
-    if (loadError) {
-        return <div role="alert" className="card text-danger">{loadError} <button className="btn btn-secondary" onClick={loadDashboardData}>Retry</button></div>;
-    }
+    const monthlyStats = bundle?.summary;
+    const lastMonthStats = bundle?.previousStats;
+    const balance = monthlyStats ? subtractAmounts(monthlyStats.totalIncome, monthlyStats.totalExpenses) : 0;
+    const expenseChange = lastMonthStats && monthlyStats && lastMonthStats.totalExpenses > 0
+        ? (monthlyStats.totalExpenses - lastMonthStats.totalExpenses) / lastMonthStats.totalExpenses * 100
+        : null;
+    const incomeChange = lastMonthStats && monthlyStats && lastMonthStats.totalIncome > 0
+        ? (monthlyStats.totalIncome - lastMonthStats.totalIncome) / lastMonthStats.totalIncome * 100
+        : null;
 
     return (
         <div>
@@ -218,6 +210,20 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                 </button>
             </div>
 
+            <div role="status">{loading && bundle && 'Updating dashboard…'}</div>
+            {loadError && <div role="alert" className="card text-danger">{loadError} <button className="btn btn-secondary" onClick={loadDashboardData}>Retry</button></div>}
+            {loading && !bundle && (
+                <div role="status">
+                    <span className="sr-only">Loading dashboard…</span>
+                    <div className="stats-grid" aria-hidden="true">
+                        {Array.from({ length: 4 }, (_, index) => (
+                            <div key={index} className="stat-card h-24 bg-concrete/30" />
+                        ))}
+                    </div>
+                </div>
+            )}
+            {bundle && monthlyStats && (
+                <div aria-busy={loading}>
             {/* Stats Grid -> Date Ledger Style */}
             <div className="stats-grid">
                 <div className="stat-card">
@@ -225,10 +231,10 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                         <TrendingDown size={14} strokeWidth={2.5} /> MONTHLY EXPENSES
                     </div>
                     <div className="stat-value font-mono">
-                        €{monthlyStats?.totalExpenses.toFixed(2) || '0.00'}
+                        {formatCurrency(monthlyStats.totalExpenses)}
                     </div>
-                    <div className={`stat-change font-mono ${expenseChange > 0 ? 'text-danger' : 'text-success'}`}>
-                        {expenseChange > 0 ? '▲' : '▼'} {Math.abs(expenseChange).toFixed(1)}% VS PREVIOUS
+                    <div className={`stat-change font-mono ${expenseChange === null ? 'text-muted' : expenseChange > 0 ? 'text-danger' : 'text-success'}`}>
+                        {expenseChange === null ? '—' : `${expenseChange > 0 ? '▲' : '▼'} ${Math.abs(expenseChange).toFixed(1)}% VS PREVIOUS`}
                     </div>
                 </div>
 
@@ -237,10 +243,10 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                         <TrendingUp size={14} strokeWidth={2.5} /> MONTHLY INCOME
                     </div>
                     <div className="stat-value font-mono">
-                        €{monthlyStats?.totalIncome.toFixed(2) || '0.00'}
+                        {formatCurrency(monthlyStats.totalIncome)}
                     </div>
-                    <div className={`stat-change font-mono ${incomeChange >= 0 ? 'text-success' : 'text-danger'}`}>
-                        {incomeChange >= 0 ? '▲' : '▼'} {Math.abs(incomeChange).toFixed(1)}% VS PREVIOUS
+                    <div className={`stat-change font-mono ${incomeChange === null ? 'text-muted' : incomeChange >= 0 ? 'text-success' : 'text-danger'}`}>
+                        {incomeChange === null ? '—' : `${incomeChange >= 0 ? '▲' : '▼'} ${Math.abs(incomeChange).toFixed(1)}% VS PREVIOUS`}
                     </div>
                 </div>
 
@@ -248,11 +254,11 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                     <div className="stat-label">
                         <PiggyBank size={14} strokeWidth={2.5} /> NET BALANCE
                     </div>
-                    <div className={`stat-value font-mono ${((monthlyStats?.totalIncome || 0) - (monthlyStats?.totalExpenses || 0)) >= 0 ? 'text-success' : 'text-danger'}`}>
-                        €{((monthlyStats?.totalIncome || 0) - (monthlyStats?.totalExpenses || 0)).toFixed(2)}
+                    <div className={`stat-value font-mono ${balance >= 0 ? 'text-success' : 'text-danger'}`}>
+                        {formatCurrency(balance)}
                     </div>
                     <div className="stat-change font-mono text-muted">
-                        {monthlyStats?.transactionCount || 0} records found
+                        {monthlyStats.transactionCount} records found
                     </div>
                 </div>
 
@@ -261,10 +267,10 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                         <CreditCard size={14} strokeWidth={2.5} /> DAILY AVERAGE
                     </div>
                     <div className="stat-value font-mono">
-                        €{dailyAverage.toFixed(2)}
+                        {formatCurrency(bundle.dailyAverage)}
                     </div>
                     <div className="stat-change font-mono text-muted">
-                        RANGE: 30 DAYS
+                        PER DAY IN SELECTED MONTH
                     </div>
                 </div>
             </div>
@@ -276,37 +282,25 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                         <h2 className="font-display text-lg">CATEGORY DISTRIBUTION</h2>
                     </div>
                     <div className="chart-center-container">
-                        {categoryBreakdown.length > 0 ? (
+                        {bundle.categoryBreakdown.length > 0 ? (
                             <Doughnut 
                                 aria-label="Expense distribution by category"
-                                data={{
-                                    labels: categoryBreakdown.map(c => c.label),
-                                    datasets: [{
-                                        data: categoryBreakdown.map(c => c.value),
-                                        backgroundColor: ['#0A1F3D', '#D1D1D1', '#0F0F0F', '#F5F5F0', '#008F39', '#E30613'],
-                                        borderWidth: 1,
-                                        borderColor: '#0F0F0F'
-                                    }]
-                                }} 
-                                options={{
-                                    cutout: '70%',
-                                    plugins: { legend: { display: false } },
-                                    animation: { duration: 0 }
-                                }} 
+                                data={doughnutData}
+                                options={doughnutOptions}
                             />
                         ) : (
                             <div className="flex items-center justify-center h-full font-mono text-muted">NO DATA</div>
                         )}
                     </div>
-                    {categoryBreakdown.length > 0 && (
+                    {bundle.categoryBreakdown.length > 0 && (
                         <div className="mt-xl">
-                            {categoryBreakdown.map((cat, i) => (
+                            {bundle.categoryBreakdown.map((cat, i) => (
                                 <div key={i} className="ledger-row font-mono">
                                     <div className="flex items-center gap-sm">
                                         <div className="color-indicator" style={{ background: cat.color }} />
                                         <span>{cat.label.toUpperCase()}</span>
                                     </div>
-                                    <span>€{cat.value.toFixed(2)}</span>
+                                    <span>{formatCurrency(cat.value)}</span>
                                 </div>
                             ))}
                         </div>
@@ -319,20 +313,9 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                         <h2 className="font-display text-lg">6-MONTH TREND</h2>
                     </div>
                     <div className="chart-container" style={{ height: '260px' }}>
-                        <Line aria-label="Six-month spending trend" data={lineData} options={{
-                            ...lineOptions,
-                            plugins: { legend: { display: false } },
-                            scales: {
-                                ...lineOptions.scales,
-                                x: { ...lineOptions.scales.x, grid: { display: false } },
-                                y: { ...lineOptions.scales.y, grid: { color: '#D1D1D1' } }
-                            },
-                            animation: { duration: 0 }
-                        } as never} />
+                        <Line aria-label="Six-month spending trend" data={lineData} options={lineOptions} />
                     </div>
-                    <div className="mt-xl font-mono text-muted text-right text-xs">
-                        DATA SOURCE: LOCAL SQL LEDGER
-                    </div>
+                    <TrendDataTable points={bundle.monthlyTrend} />
                 </div>
             </div>
 
@@ -340,17 +323,17 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
             <div className="card mt-2xl">
                 <div className="card-header border-b pb-sm mb-xl">
                     <h2 className="font-display text-lg">
-                        {isCurrentMonth
+                        {monthlyStats.month === format(new Date(), 'yyyy-MM')
                             ? `CURRENT TRANSACTION LOG`
-                            : `TRANSACTION ARCHIVE_${format(selectedMonth, 'yyyy_MM').toUpperCase()}`}
+                            : `TRANSACTION ARCHIVE_${monthlyStats.month.replace('-', '_')}`}
                     </h2>
                     <span className="font-mono text-muted text-sm">
-                        {recentTransactions.length} records
+                        {bundle.transactions.length} records
                     </span>
                 </div>
                 <div className="transaction-list">
-                    {recentTransactions.length > 0 ? (
-                        recentTransactions.map(t => {
+                    {bundle.transactions.length > 0 ? (
+                        bundle.transactions.slice(0, RECENT_LIMIT).map(t => {
                             const category = categoryMap.get(t.categoryId);
                             return (
                                 <div key={t.id} className="transaction-item">
@@ -364,18 +347,24 @@ export const Dashboard = memo(function Dashboard({ onAddTransaction, refreshTrig
                                         </div>
                                     </div>
                                     <div className={`transaction-amount font-mono ${t.amount < 0 ? 'text-danger' : 'text-success'}`}>
-                                        {t.amount < 0 ? '-' : '+'}€{Math.abs(t.amount).toFixed(2)}
+                                        {formatSignedAmount(t.amount, /^[A-Z]{3}$/i.test(t.currency) ? t.currency : undefined)}
                                     </div>
                                 </div>
                             );
                         })
                     ) : (
                         <div className="p-2xl text-center font-mono text-muted">
-                            NO TRANSACTIONS FOUND
+                            <p>No transactions this month.</p>
+                            <button className="btn btn-secondary mt-md" onClick={onAddTransaction}>Add a transaction</button>
                         </div>
                     )}
                 </div>
+                {bundle.transactions.length > 0 && (
+                    <a className="btn btn-secondary mt-md" href={hrefForPage('transactions')}>View all transactions</a>
+                )}
             </div>
+                </div>
+            )}
         </div>
     );
 });

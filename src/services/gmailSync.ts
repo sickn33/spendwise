@@ -1,8 +1,8 @@
 import { bulkAddTransactions, db } from '../db/database';
 import type { Transaction } from '../types';
-import { classifyTransaction } from './classifier';
+import { classifyWithSnapshot, loadCategorySnapshot } from './classifier';
 import { parseCardEmailText } from './cardEmailParser';
-import { format } from 'date-fns';
+import { toCents } from '../utils/money';
 
 const GOOGLE_IDENTITY_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
@@ -101,24 +101,23 @@ interface GmailAttachmentResponse {
   data?: string;
 }
 
-interface DuplicateCandidate {
-  description: string;
-  details: string;
-}
-
 interface DuplicateScanTransaction {
   id?: number;
   date: Date;
   amount: number;
   description: string;
   tags: string[];
+  details?: string;
+  currency?: string;
+  account?: string;
 }
 
 const GENERIC_MERCHANT_NAMES = new Set([
   'transazione carta',
   'pagamento carta',
   'operazione carta',
-  'spesa carta'
+  'spesa carta',
+  'card transaction'
 ]);
 
 export const DEFAULT_GMAIL_SYNC_SETTINGS: GmailSyncSettings = {
@@ -189,23 +188,6 @@ export function resolveGmailSearchQuery(settings: Pick<GmailSyncSettings, 'sende
   return customQuery || buildGmailSearchQuery(settings.senderEmail);
 }
 
-export function generateTransactionHash(
-  date: Date,
-  amount: number,
-  description: string,
-  details: string
-): string {
-  const dateStr = format(date, 'yyyy-MM-dd');
-  const normalizedDescription = description.toLowerCase().trim();
-  const normalizedDetails = details.toLowerCase().trim();
-  return `${dateStr}|${amount}|${normalizedDescription}|${normalizedDetails}`;
-}
-
-export function buildDateAmountKey(date: Date, amount: number): string {
-  const dateStr = format(date, 'yyyy-MM-dd');
-  return `${dateStr}|${amount.toFixed(2)}`;
-}
-
 function normalizeForDuplicateCheck(value: string): string {
   return value
     .toLowerCase()
@@ -218,7 +200,7 @@ function normalizeForDuplicateCheck(value: string): string {
 
 function hasGmailTag(tags: string[] | undefined): boolean {
   if (!tags?.length) return false;
-  if (tags.includes('gmail')) return true;
+  if (tags.includes('gmail') || tags.includes('gmail-sync')) return true;
   return tags.some(tag => tag.startsWith('gmail-msg:'));
 }
 
@@ -230,7 +212,7 @@ function merchantTokens(value: string): string[] {
     .filter(token => !/^\d+$/.test(token));
 }
 
-function areLikelySameMerchant(a: string, b: string): boolean {
+export function areLikelySameMerchant(a: string, b: string): boolean {
   const normalizedA = normalizeForDuplicateCheck(a);
   const normalizedB = normalizeForDuplicateCheck(b);
   if (!normalizedA || !normalizedB) return false;
@@ -253,82 +235,10 @@ function areLikelySameMerchant(a: string, b: string): boolean {
   return false;
 }
 
-function merchantQualityScore(transaction: DuplicateScanTransaction): number {
-  const normalized = normalizeForDuplicateCheck(transaction.description);
-  const tokens = merchantTokens(transaction.description);
-  const hasDigits = /\d{4,}/.test(transaction.description);
-
-  let score = 0;
-  score += normalized.length * 0.05;
-  score += tokens.length * 2;
-  if (hasDigits) score += 1;
-  if (hasGmailTag(transaction.tags)) score -= 3;
-  if (isGenericMerchantName(transaction.description)) score -= 100;
-
-  return score;
-}
-
 export function isGenericMerchantName(merchant: string): boolean {
   const normalized = normalizeForDuplicateCheck(merchant);
   if (!normalized) return true;
   return GENERIC_MERCHANT_NAMES.has(normalized);
-}
-
-export function isLikelyDuplicateByDateAmount(
-  date: Date,
-  amount: number,
-  merchant: string,
-  existingByDateAmount: Map<string, DuplicateCandidate[]>
-): boolean {
-  const key = buildDateAmountKey(date, amount);
-  const candidates = existingByDateAmount.get(key);
-  if (!candidates?.length) return false;
-
-  if (isGenericMerchantName(merchant)) {
-    return true;
-  }
-
-  const normalizedMerchant = normalizeForDuplicateCheck(merchant);
-
-  return candidates.some(candidate => {
-    const description = normalizeForDuplicateCheck(candidate.description);
-    const details = normalizeForDuplicateCheck(candidate.details);
-
-    if (isGenericMerchantName(candidate.description)) return true;
-    if (description === normalizedMerchant) return true;
-    if (details.includes(normalizedMerchant)) return true;
-    if (normalizedMerchant.includes(description) && description.length >= 4) return true;
-    return false;
-  });
-}
-
-interface SyncDuplicateCandidate {
-  date: Date;
-  amount: number;
-  description: string;
-  details: string;
-}
-
-export function hasLikelyExistingDuplicate(
-  date: Date,
-  amount: number,
-  merchant: string,
-  existingTransactions: SyncDuplicateCandidate[]
-): boolean {
-  const toleranceMs = 36 * 60 * 60 * 1000;
-  const sameAmountCandidates = existingTransactions.filter(transaction => {
-    if (transaction.amount.toFixed(2) !== amount.toFixed(2)) return false;
-    return Math.abs(transaction.date.getTime() - date.getTime()) <= toleranceMs;
-  });
-
-  if (sameAmountCandidates.length === 0) return false;
-  if (isGenericMerchantName(merchant)) return true;
-
-  return sameAmountCandidates.some(candidate => {
-    if (isGenericMerchantName(candidate.description)) return true;
-    if (areLikelySameMerchant(merchant, candidate.description)) return true;
-    return false;
-  });
 }
 
 function decodeBase64Url(data: string): string {
@@ -454,126 +364,108 @@ function extractMessageIdTags(tags: string[] | undefined): string[] {
     .filter(Boolean);
 }
 
-export function findLikelyDuplicateTransactionIds(
-  transactions: DuplicateScanTransaction[]
-): number[] {
+const DAY_MS = 24 * 60 * 60 * 1000;
+const GMAIL_ACCOUNT = 'Payment card (email)';
+const MATCHED_STATEMENT_TAG = 'gmail-statement-match';
+
+function isGmailCardAlert(row: Pick<DuplicateScanTransaction, 'account' | 'tags'>): boolean {
+  return !row.tags?.includes(MATCHED_STATEMENT_TAG) &&
+    (row.account?.trim().toLowerCase() === GMAIL_ACCOUNT.toLowerCase() || hasGmailTag(row.tags));
+}
+
+function matchesStatementMerchant(alert: Pick<DuplicateScanTransaction, 'description' | 'details'>, statement: DuplicateScanTransaction): boolean {
+  if (isGenericMerchantName(statement.description)) return false;
+  if (!isGenericMerchantName(alert.description)) return areLikelySameMerchant(alert.description, statement.description);
+
+  const merchant = normalizeForDuplicateCheck(statement.description);
+  const source = normalizeForDuplicateCheck(alert.details ?? '');
+  return merchant.length >= 4 && ` ${source} `.includes(` ${merchant} `);
+}
+
+function matchedStatementTags(statement: DuplicateScanTransaction, messageId: string): string[] {
+  return [...(statement.tags ?? []), MATCHED_STATEMENT_TAG, `gmail-msg:${messageId}`];
+}
+
+type TimedAmount = Pick<DuplicateScanTransaction, 'date' | 'amount' | 'currency'>;
+
+function amountWindowKey(transaction: TimedAmount, dayOffset = 0): string {
+  const day = Math.floor(transaction.date.getTime() / DAY_MS) + dayOffset;
+  return JSON.stringify([toCents(transaction.amount), transaction.currency?.trim().toUpperCase() ?? '', day]);
+}
+
+function indexByAmountWindow<T extends TimedAmount>(index: Map<string, T[]>, transaction: T): void {
+  const key = amountWindowKey(transaction);
+  const bucket = index.get(key) ?? [];
+  bucket.push(transaction);
+  index.set(key, bucket);
+}
+
+function nearbyAmountMatches<T extends TimedAmount>(index: Map<string, T[]>, transaction: TimedAmount): T[] {
+  return [-1, 0, 1]
+    .flatMap(offset => index.get(amountWindowKey(transaction, offset)) ?? [])
+    .filter(candidate => Math.abs(candidate.date.getTime() - transaction.date.getTime()) <= DAY_MS);
+}
+
+function planGmailDuplicateCleanup(transactions: DuplicateScanTransaction[]) {
   const toDelete = new Set<number>();
-
-  // Rule 1: exact duplicate imports with same Gmail message ID
-  const byMessageId = new Map<string, number[]>();
-  for (const transaction of transactions) {
-    if (!transaction.id) continue;
-
-    for (const messageId of extractMessageIdTags(transaction.tags)) {
-      const ids = byMessageId.get(messageId) ?? [];
-      ids.push(transaction.id);
-      byMessageId.set(messageId, ids);
+  const links: Array<{ statementId: number; tags: string[] }> = [];
+  const byMessageId = new Map<string, DuplicateScanTransaction[]>();
+  const candidates = transactions.filter((row): row is DuplicateScanTransaction & { id: number } => row.id !== undefined);
+  for (const row of candidates) {
+    for (const messageId of new Set(extractMessageIdTags(row.tags))) {
+      const key = JSON.stringify([messageId, row.currency?.trim().toUpperCase(), row.account?.trim().toLowerCase()]);
+      const group = byMessageId.get(key) ?? [];
+      group.push(row);
+      byMessageId.set(key, group);
     }
   }
 
-  for (const ids of byMessageId.values()) {
-    if (ids.length < 2) continue;
-    ids.sort((a, b) => a - b);
-    for (const id of ids.slice(1)) {
-      toDelete.add(id);
-    }
+  for (const group of byMessageId.values()) {
+    group.sort((a, b) => Number(isGenericMerchantName(a.description)) - Number(isGenericMerchantName(b.description))
+      || a.id! - b.id!);
+    for (const row of group.slice(1)) toDelete.add(row.id!);
   }
 
-  // Rule 2: generic merchant duplicated by a specific merchant with same amount and close date.
-  // We allow up to 24h to absorb timezone/day serialization drifts.
-  const byAmount = new Map<string, DuplicateScanTransaction[]>();
-  for (const transaction of transactions) {
-    const key = transaction.amount.toFixed(2);
-    const list = byAmount.get(key) ?? [];
-    list.push(transaction);
-    byAmount.set(key, list);
+  const statements = new Map<string, typeof candidates>();
+  const alerts = new Map<string, typeof candidates>();
+  for (const row of candidates) {
+    if (toDelete.has(row.id) || !row.currency?.trim() || row.tags?.includes(MATCHED_STATEMENT_TAG)) continue;
+    indexByAmountWindow(isGmailCardAlert(row) ? alerts : statements, row);
   }
 
-  const oneDayMs = 24 * 60 * 60 * 1000;
-  for (const group of byAmount.values()) {
-    const specificTransactions = group.filter(transaction => !isGenericMerchantName(transaction.description));
-    if (specificTransactions.length === 0) continue;
-
-    for (const transaction of group) {
-      if (!transaction.id) continue;
-      if (!isGenericMerchantName(transaction.description)) continue;
-
-      const hasSpecificCounterpart = specificTransactions.some(specific => {
-        return Math.abs(specific.date.getTime() - transaction.date.getTime()) <= oneDayMs;
-      });
-
-      if (hasSpecificCounterpart) {
-        toDelete.add(transaction.id);
+  // A heuristic match must be unambiguous in both directions.
+  for (const group of alerts.values()) {
+    for (const alert of group) {
+      const matches = nearbyAmountMatches(statements, alert).filter(statement => matchesStatementMerchant(alert, statement));
+      if (matches.length !== 1) continue;
+      const [statement] = matches;
+      if (nearbyAmountMatches(alerts, statement).filter(other => matchesStatementMerchant(other, statement)).length !== 1) continue;
+      const messageIds = [...new Set(extractMessageIdTags(alert.tags))];
+      if (messageIds.length > 1) continue;
+      if (messageIds.length === 1) {
+        links.push({ statementId: statement.id, tags: matchedStatementTags(statement, messageIds[0]) });
       }
+      toDelete.add(alert.id);
     }
   }
 
-  // Rule 3: specific-vs-specific duplicates from different sources (CSV vs Gmail)
-  // Same amount and close date, merchant names equivalent after normalization/token matching.
-  for (const group of byAmount.values()) {
-    for (let i = 0; i < group.length; i++) {
-      const left = group[i];
-      if (!left.id || toDelete.has(left.id)) continue;
-      if (isGenericMerchantName(left.description)) continue;
+  return { removedIds: [...toDelete].sort((a, b) => a - b), links };
+}
 
-      for (let j = i + 1; j < group.length; j++) {
-        const right = group[j];
-        if (!right.id || toDelete.has(right.id)) continue;
-        if (isGenericMerchantName(right.description)) continue;
-
-        if (Math.abs(left.date.getTime() - right.date.getTime()) > oneDayMs) {
-          continue;
-        }
-
-        const leftIsGmail = hasGmailTag(left.tags);
-        const rightIsGmail = hasGmailTag(right.tags);
-        if (leftIsGmail === rightIsGmail) {
-          continue;
-        }
-
-        if (!areLikelySameMerchant(left.description, right.description)) {
-          continue;
-        }
-
-        const leftScore = merchantQualityScore(left);
-        const rightScore = merchantQualityScore(right);
-
-        if (leftScore > rightScore) {
-          toDelete.add(right.id);
-        } else if (rightScore > leftScore) {
-          toDelete.add(left.id);
-        } else {
-          // tie-breaker: keep the oldest row (typically original CSV import)
-          toDelete.add(left.id > right.id ? left.id : right.id);
-        }
-      }
-    }
-  }
-
-  return [...toDelete].sort((a, b) => a - b);
+export function findLikelyDuplicateTransactionIds(transactions: DuplicateScanTransaction[]): number[] {
+  return planGmailDuplicateCleanup(transactions).removedIds;
 }
 
 export async function cleanupLikelyGmailDuplicates(): Promise<GmailDuplicateCleanupResult> {
-  const transactions = await db.transactions.toArray();
-  const removedIds = findLikelyDuplicateTransactionIds(
-    transactions.map(transaction => ({
-      id: transaction.id,
-      date: transaction.date,
-      amount: transaction.amount,
-      description: transaction.description,
-      tags: transaction.tags ?? []
-    }))
-  );
-
-  if (removedIds.length > 0) {
-    await db.transactions.bulkDelete(removedIds);
-  }
-
-  return {
-    scanned: transactions.length,
-    removed: removedIds.length,
-    removedIds
-  };
+  return db.transaction('rw', db.transactions, async () => {
+    const transactions = await db.transactions.toArray();
+    const { removedIds, links } = planGmailDuplicateCleanup(transactions);
+    for (const { statementId, tags } of links) {
+      await db.transactions.update(statementId, { tags, updatedAt: new Date() });
+    }
+    if (removedIds.length > 0) await db.transactions.bulkDelete(removedIds);
+    return { scanned: transactions.length, removed: removedIds.length, removedIds };
+  });
 }
 
 async function gmailGet<T>(
@@ -718,164 +610,164 @@ export async function syncCardTransactionsFromGmail(options: {
     };
   }
 
-  const existingTransactions = await db.transactions.toArray();
-  const existingForSyncDedup: SyncDuplicateCandidate[] = existingTransactions.map(transaction => ({
-    date: transaction.date,
-    amount: transaction.amount,
-    description: transaction.description,
-    details: transaction.details
-  }));
-  const existingHashes = new Set(
-    existingTransactions.map(transaction =>
-      generateTransactionHash(transaction.date, transaction.amount, transaction.description, transaction.details)
-    )
-  );
-  const existingByDateAmount = new Map<string, DuplicateCandidate[]>();
-  const existingByMessageId = new Map<string, Transaction[]>();
-  const oneDayMs = 24 * 60 * 60 * 1000;
-
-  for (const transaction of existingTransactions) {
-    const dateAmountKey = buildDateAmountKey(transaction.date, transaction.amount);
-    const bucket = existingByDateAmount.get(dateAmountKey) ?? [];
-    bucket.push({
-      description: transaction.description,
-      details: transaction.details
-    });
-    existingByDateAmount.set(dateAmountKey, bucket);
-
-    for (const messageId of extractMessageIdTags(transaction.tags)) {
-      const list = existingByMessageId.get(messageId) ?? [];
-      list.push(transaction);
-      existingByMessageId.set(messageId, list);
+  const messageTags = messageRefs.map(ref => `gmail-msg:${ref.id}`);
+  const existingSpecific = new Set<string>();
+  const indexed = await db.transactions.where('tags').anyOf(messageTags).distinct().toArray();
+  for (const row of indexed) {
+    if (!isGenericMerchantName(row.description)) {
+      for (const id of extractMessageIdTags(row.tags)) existingSpecific.add(id);
     }
   }
 
-  const toAdd: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>[] = [];
-  const errors: string[] = [];
-  let skipped = 0;
-  let updated = 0;
-  let removed = 0;
+  const pending = messageRefs.filter(ref => !existingSpecific.has(ref.id));
+  const fetched = new Array<Awaited<ReturnType<typeof fetchAlert>>>(pending.length);
 
-  for (const messageRef of messageRefs) {
+  async function fetchAlert(ref: GmailMessageRef) {
     try {
-      const detail = await gmailGet<GmailMessageDetail>(options.accessToken, `messages/${messageRef.id}`, {
-        format: 'full'
-      });
-
-      const fallbackDate = detail.internalDate ? new Date(Number.parseInt(detail.internalDate, 10)) : new Date();
+      const detail = await gmailGet<GmailMessageDetail>(options.accessToken, `messages/${ref.id}`, { format: 'full' });
+      if (detail.id !== ref.id) throw new Error('Gmail returned a different message ID');
+      const receivedAt = new Date(Number(detail.internalDate));
+      const fallbackDate = Number.isFinite(receivedAt.getTime()) ? receivedAt : new Date();
       const subject = getHeaderValue(detail.payload, 'Subject');
-      const bodyText = await extractMessageBodyFromMessage(options.accessToken, detail.id, detail.payload);
+      const bodyText = await extractMessageBodyFromMessage(options.accessToken, ref.id, detail.payload);
       const sourceText = [subject, bodyText, detail.snippet].filter(Boolean).join(' | ');
-      const parsed = parseCardEmailText(sourceText, fallbackDate);
-
-      const existingForMessage = existingByMessageId.get(detail.id) ?? [];
-      if (existingForMessage.length > 0) {
-        const genericExisting = existingForMessage.find(
-          transaction => transaction.id && isGenericMerchantName(transaction.description)
-        );
-
-        if (!genericExisting?.id || !parsed || isGenericMerchantName(parsed.merchant)) {
-          skipped++;
-          continue;
-        }
-
-        const details = parsed.details.slice(0, 400);
-        const specificCounterpart = existingTransactions.find(transaction => {
-          if (!transaction.id || transaction.id === genericExisting.id) return false;
-          if (transaction.amount.toFixed(2) !== parsed.amount.toFixed(2)) return false;
-          if (isGenericMerchantName(transaction.description)) return false;
-          return Math.abs(transaction.date.getTime() - parsed.date.getTime()) <= oneDayMs;
-        });
-
-        if (specificCounterpart) {
-          await db.transactions.delete(genericExisting.id);
-          removed++;
-        } else {
-          const classification = await classifyTransaction(parsed.merchant, details, parsed.amount);
-          await db.transactions.update(genericExisting.id, {
-            description: parsed.merchant,
-            details,
-            categoryId: classification.categoryId,
-            updatedAt: new Date()
-          });
-          updated++;
-        }
-
-        skipped++;
-        continue;
-      }
-
-      if (!parsed) {
-        skipped++;
-        continue;
-      }
-
-      const details = parsed.details.slice(0, 400);
-      const hash = generateTransactionHash(parsed.date, parsed.amount, parsed.merchant, details);
-
-      if (existingHashes.has(hash)) {
-        skipped++;
-        continue;
-      }
-
-      if (isLikelyDuplicateByDateAmount(parsed.date, parsed.amount, parsed.merchant, existingByDateAmount)) {
-        skipped++;
-        continue;
-      }
-
-      if (hasLikelyExistingDuplicate(parsed.date, parsed.amount, parsed.merchant, existingForSyncDedup)) {
-        skipped++;
-        continue;
-      }
-
-      const classification = await classifyTransaction(parsed.merchant, details, parsed.amount);
-      const dateAmountKey = buildDateAmountKey(parsed.date, parsed.amount);
-      const bucket = existingByDateAmount.get(dateAmountKey) ?? [];
-      bucket.push({
-        description: parsed.merchant,
-        details
-      });
-      existingByDateAmount.set(dateAmountKey, bucket);
-
-      existingHashes.add(hash);
-      existingByMessageId.set(detail.id, []);
-      existingForSyncDedup.push({
-        date: parsed.date,
-        amount: parsed.amount,
-        description: parsed.merchant,
-        details
-      });
-      toAdd.push({
-        date: parsed.date,
-        description: parsed.merchant,
-        details,
-        amount: parsed.amount,
-        currency: parsed.currency,
-        categoryId: classification.categoryId,
-        subcategoryId: undefined,
-        isRecurring: false,
-        tags: ['gmail', 'bank-card', `gmail-msg:${detail.id}`],
-        account: 'Payment card (email)',
-        isContabilized: false
-      });
+      return { id: ref.id, parsed: parseCardEmailText(sourceText, fallbackDate) };
     } catch (error) {
-      errors.push(
-        `Message ${messageRef.id}: ${error instanceof Error ? error.message : 'Unknown error'}`
-      );
+      return { id: ref.id, error: `Message ${ref.id}: ${error instanceof Error ? error.message : 'Unknown error'}` };
     }
   }
 
-  if (toAdd.length > 0) {
-    await bulkAddTransactions(toAdd);
-  }
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(5, pending.length) }, async () => {
+    while (next < pending.length) {
+      const index = next++;
+      fetched[index] = await fetchAlert(pending[index]);
+    }
+  }));
 
-  return {
+  const errors = fetched.flatMap(entry => entry.error ? [entry.error] : []);
+  const alerts = fetched.flatMap(entry => entry.parsed ? [{ id: entry.id, ...entry.parsed }] : []);
+  const result: GmailSyncResult = {
     success: errors.length === 0,
     scanned: messageRefs.length,
-    imported: toAdd.length,
-    updated,
-    removed,
-    skipped,
+    imported: 0,
+    updated: 0,
+    removed: 0,
+    skipped: messageRefs.length - alerts.length - errors.length,
     errors
   };
+  if (!alerts.length) return result;
+
+  const snapshot = await loadCategorySnapshot();
+  return db.transaction('rw', db.transactions, async () => {
+    // Recheck the IDs after the network requests, including concurrent imports.
+    const rows = await db.transactions.where('tags').anyOf(alerts.map(alert => `gmail-msg:${alert.id}`)).distinct().toArray();
+    const byMessageId = new Map<string, Transaction[]>();
+    for (const row of rows) {
+      for (const id of extractMessageIdTags(row.tags)) {
+        const group = byMessageId.get(id) ?? [];
+        group.push(row);
+        byMessageId.set(id, group);
+      }
+    }
+
+    const dates = alerts.map(alert => alert.date.getTime());
+    const candidates = await db.transactions.where('date').between(
+      new Date(Math.min(...dates) - DAY_MS), new Date(Math.max(...dates) + DAY_MS), true, true
+    ).toArray();
+    const legacyAlerts = new Map<string, Transaction[]>();
+    const existingAlerts = new Map<string, Transaction[]>();
+    const statements = new Map<string, Transaction[]>();
+    for (const row of candidates) {
+      if (isGmailCardAlert(row)) {
+        indexByAmountWindow(existingAlerts, row);
+        if (!extractMessageIdTags(row.tags).length) indexByAmountWindow(legacyAlerts, row);
+      } else if (!row.tags?.includes(MATCHED_STATEMENT_TAG) && !isGenericMerchantName(row.description)) {
+        indexByAmountWindow(statements, row);
+      }
+    }
+
+    const statementMatches = new Map<string, Transaction[]>();
+    const statementMatchCounts = new Map<number, number>();
+    for (const alert of alerts) {
+      if (byMessageId.has(alert.id)) continue;
+      const matches = nearbyAmountMatches(statements, alert).filter(row =>
+        matchesStatementMerchant({ description: alert.merchant, details: alert.details }, row));
+      statementMatches.set(alert.id, matches);
+      for (const row of matches) {
+        statementMatchCounts.set(row.id!, (statementMatchCounts.get(row.id!) ?? 0) + 1);
+      }
+    }
+
+    const toAdd: Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>[] = [];
+    for (const alert of alerts) {
+      const details = alert.details.slice(0, 400);
+      const existing = byMessageId.get(alert.id) ?? [];
+      if (existing.length) {
+        const [row] = existing;
+        if (existing.length === 1 && row.id !== undefined && row.account === GMAIL_ACCOUNT
+          && row.currency?.trim().toUpperCase() === alert.currency
+          && toCents(row.amount) === toCents(alert.amount)
+          && isGenericMerchantName(row.description) && !isGenericMerchantName(alert.merchant)
+          && extractMessageIdTags(row.tags).every(id => id === alert.id)) {
+          const { categoryId } = classifyWithSnapshot(snapshot, alert.merchant, details, alert.amount);
+          await db.transactions.update(row.id, {
+            description: alert.merchant,
+            details,
+            categoryId,
+            updatedAt: new Date()
+          });
+          result.updated++;
+        }
+        result.skipped++;
+        continue;
+      }
+
+      // Legacy Gmail rows can be linked when they carry the identical source text and timestamp.
+      const legacy = nearbyAmountMatches(legacyAlerts, alert).filter(row =>
+        row.id !== undefined && row.date.getTime() === alert.date.getTime() &&
+        row.details === details && row.description === alert.merchant);
+      if (legacy.length === 1) {
+        const [row] = legacy;
+        await db.transactions.update(row.id!, { tags: [...(row.tags ?? []), `gmail-msg:${alert.id}`], updatedAt: new Date() });
+        const bucket = legacyAlerts.get(amountWindowKey(row))!;
+        bucket.splice(bucket.indexOf(row), 1);
+        result.updated++;
+        result.skipped++;
+        continue;
+      }
+
+      const matches = statementMatches.get(alert.id) ?? [];
+      if (matches.length === 1) {
+        const [statement] = matches;
+        if (statementMatchCounts.get(statement.id!) === 1 &&
+          !nearbyAmountMatches(existingAlerts, statement).some(other => matchesStatementMerchant(other, statement))) {
+          await db.transactions.update(statement.id!, {
+            tags: matchedStatementTags(statement, alert.id),
+            updatedAt: new Date()
+          });
+          result.updated++;
+          result.skipped++;
+          continue;
+        }
+      }
+
+      const { categoryId } = classifyWithSnapshot(snapshot, alert.merchant, details, alert.amount);
+      toAdd.push({
+        date: alert.date,
+        description: alert.merchant,
+        details,
+        amount: alert.amount,
+        currency: alert.currency,
+        categoryId,
+        isRecurring: false,
+        tags: ['gmail', 'bank-card', `gmail-msg:${alert.id}`],
+        account: GMAIL_ACCOUNT,
+        isContabilized: false
+      });
+    }
+    if (toAdd.length) await bulkAddTransactions(toAdd);
+    result.imported = toAdd.length;
+    return result;
+  });
 }

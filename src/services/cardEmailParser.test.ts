@@ -18,6 +18,26 @@ describe('parseCardEmailText', () => {
     expect(parsed?.date.getMinutes()).toBe(21);
   });
 
+  it.each(['EUR 1234,56', 'EUR 1.234,56', '€ 1.234,56', '1,234.56 EUR'])(
+    'reads the full amount in %s without masking the transaction date',
+    amount => {
+      const parsed = parseCardEmailText(
+        `Pagamento di ${amount} presso EXAMPLE MARKET il 10.02.2026 alle 14:21`,
+        new Date(2026, 1, 12)
+      );
+
+      expect(parsed).toMatchObject({ amount: -1234.56, date: new Date(2026, 1, 10, 14, 21) });
+    }
+  );
+
+  it.each(['For a refund, contact support.', 'Per un rimborso, contatta l’assistenza.'])(
+    'keeps a card debit negative when the footer says %s',
+    footer => {
+      const text = `Card payment | EUR 14.99 at EXAMPLE STORE. ${footer}`;
+      expect(parseCardEmailText(text, new Date())?.amount).toBe(-14.99);
+    }
+  );
+
   it('parses a refund as positive amount', () => {
     const text = 'Rimborso di EUR 5,00 da EXAMPLE PAY in data 11/02/2026 ore 09:10.';
     const fallbackDate = new Date('2026-02-12T09:00:00.000Z');

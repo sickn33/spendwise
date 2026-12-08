@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useRef, useState, memo } from 'react';
-import { importCardExcel, previewCardExcel, type ImportPreviewResult } from '../services/importer';
-import {
-    getTransactions,
-    clearAllTransactions
-} from '../db/database';
-import { exportToExcel, exportToCSV } from '../services/importer';
+import { exportToExcel, exportToCSV, importCardExcel, previewCardExcel, type ImportPreviewResult } from '../services/importer';
+import { db, getTransactions, clearAllTransactions } from '../db/database';
+import { invalidateClassifierCache } from '../services/classifier';
+import { invalidateQueryCache } from '../services/queryCache';
+import type { Transaction } from '../types';
 import { ImportPreviewModal } from './ImportPreviewModal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { createBackupSnapshot, parseBackupText, restoreBackup, type BackupSnapshotV2 } from '../services/backup';
@@ -39,6 +38,20 @@ import {
 
 const LAST_GMAIL_SYNC_KEY = 'spendwise-gmail-last-sync';
 
+type ActionResult = { success: boolean; message: string };
+
+function ActionFeedback({ label, result, pending }: { label: string; result: ActionResult | null; pending?: string }) {
+    return (
+        <div
+            role="status"
+            aria-label={label}
+            className={result && !pending ? `mt-md p-md font-mono text-xs border-l-4 ${result.success ? 'border-success text-success' : 'border-danger text-danger'}` : undefined}
+        >
+            {pending ?? result?.message}
+        </div>
+    );
+}
+
 interface SettingsProps {
     onTransactionsImported?: () => void;
     onBackupRestored?: (snapshot: BackupSnapshotV2) => void;
@@ -47,18 +60,25 @@ interface SettingsProps {
 
 export const Settings = memo(function Settings({ onTransactionsImported, onBackupRestored, backupController }: SettingsProps) {
     const [importing, setImporting] = useState(false);
-    const [importResult, setImportResult] = useState<{ success: boolean; message: string } | null>(null);
+    const [importResult, setImportResult] = useState<ActionResult | null>(null);
     const [exporting, setExporting] = useState(false);
+    const [exportResult, setExportResult] = useState<ActionResult | null>(null);
+    const [restoreResult, setRestoreResult] = useState<ActionResult | null>(null);
+    const [backupResult, setBackupResult] = useState<ActionResult | null>(null);
+    const [clearResult, setClearResult] = useState<ActionResult | null>(null);
     const [showClearConfirm, setShowClearConfirm] = useState(false);
     const [clearing, setClearing] = useState(false);
     const [dragOver, setDragOver] = useState(false);
-    const [preview, setPreview] = useState<ImportPreviewResult | null>(null);
-    const [pendingFile, setPendingFile] = useState<File | null>(null);
+    const [pendingImport, setPendingImport] = useState<{
+        file: File;
+        preview: ImportPreviewResult;
+        existingTransactions: ReadonlyMap<number, Transaction>;
+    } | null>(null);
     const [gmailSettings, setGmailSettings] = useState<GmailSyncSettings>(() => loadGmailSyncSettings());
     const [gmailToken, setGmailToken] = useState<GmailAccessToken | null>(() => loadGmailToken());
     const [gmailSyncing, setGmailSyncing] = useState(false);
     const [gmailCleaning, setGmailCleaning] = useState(false);
-    const [gmailResult, setGmailResult] = useState<{ success: boolean; message: string } | null>(null);
+    const [gmailResult, setGmailResult] = useState<ActionResult | null>(null);
     const [gmailCleanupConfirm, setGmailCleanupConfirm] = useState(false);
     const [pendingRestore, setPendingRestore] = useState<BackupSnapshotV2 | null>(null);
     const [restoring, setRestoring] = useState(false);
@@ -76,8 +96,8 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
     const restoreInputRef = useRef<HTMLInputElement>(null);
 
     async function handleFileSelect(file: File) {
-        if (!file.name.endsWith('.xlsx')) {
-            setImportResult({ success: false, message: 'Please select an Excel file (.xlsx)' });
+        if (!/\.(xlsx|csv)$/i.test(file.name)) {
+            setImportResult({ success: false, message: 'Please select an Excel (.xlsx) or CSV (.csv) file.' });
             return;
         }
 
@@ -89,8 +109,15 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
             const previewResult = await previewCardExcel(file);
             
             if (previewResult.success) {
-                setPreview(previewResult);
-                setPendingFile(file);
+                const ids = previewResult.items.flatMap(item =>
+                    item.status === 'modified' && item.existingId !== undefined ? [item.existingId] : []
+                );
+                const existing = ids.length ? await db.transactions.bulkGet(ids) : [];
+                const existingTransactions = new Map<number, Transaction>();
+                for (const transaction of existing) {
+                    if (transaction?.id !== undefined) existingTransactions.set(transaction.id, transaction);
+                }
+                setPendingImport({ file, preview: previewResult, existingTransactions });
             } else {
                 setImportResult({
                     success: false,
@@ -108,11 +135,11 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
     }
 
     async function handleConfirmImport(updateExisting: boolean) {
-        if (!pendingFile) return;
+        if (!pendingImport) return;
         
         setImporting(true);
         try {
-            const result = await importCardExcel(pendingFile, updateExisting);
+            const result = await importCardExcel(pendingImport.file, updateExisting);
             
             if (result.success) {
                 setImportResult({
@@ -135,36 +162,40 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
             });
         } finally {
             setImporting(false);
-            setPreview(null);
-            setPendingFile(null);
+            setPendingImport(null);
         }
     }
 
     async function handleExportExcel() {
+        setExportResult(null);
         setExporting(true);
         try {
             const transactions = await getTransactions();
             await exportToExcel(transactions, `spendwise_export_${new Date().toISOString().split('T')[0]}.xlsx`);
+            setExportResult({ success: true, message: 'Excel export downloaded.' });
         } catch (error) {
-            console.error('Export error:', error);
+            setExportResult({ success: false, message: error instanceof Error ? error.message : 'Export failed.' });
         } finally {
             setExporting(false);
         }
     }
 
     async function handleExportCSV() {
+        setExportResult(null);
         setExporting(true);
         try {
             const transactions = await getTransactions();
             exportToCSV(transactions, `spendwise_export_${new Date().toISOString().split('T')[0]}.csv`);
+            setExportResult({ success: true, message: 'CSV export downloaded.' });
         } catch (error) {
-            console.error('Export error:', error);
+            setExportResult({ success: false, message: error instanceof Error ? error.message : 'Export failed.' });
         } finally {
             setExporting(false);
         }
     }
 
     async function handleExportJSON() {
+        setExportResult(null);
         setExporting(true);
         try {
             const exportData = await createBackupSnapshot();
@@ -176,23 +207,25 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
             a.download = `spendwise_backup_${new Date().toISOString().split('T')[0]}.json`;
             a.click();
             URL.revokeObjectURL(url);
+            setExportResult({ success: true, message: 'JSON backup downloaded.' });
         } catch (error) {
-            console.error('Export error:', error);
+            setExportResult({ success: false, message: error instanceof Error ? error.message : 'Export failed.' });
         } finally {
             setExporting(false);
         }
     }
 
     async function handleRestoreFile(file: File) {
-        setImportResult(null);
+        setRestoreResult(null);
         if (!file.name.toLowerCase().endsWith('.json')) {
-            setImportResult({ success: false, message: 'Please select a SpendWise JSON backup.' });
+            setRestoreResult({ success: false, message: 'Please select a SpendWise JSON backup.' });
+            if (restoreInputRef.current) restoreInputRef.current.value = '';
             return;
         }
         try {
             setPendingRestore(parseBackupText(await file.text()));
         } catch (error) {
-            setImportResult({ success: false, message: error instanceof Error ? error.message : 'Invalid backup file.' });
+            setRestoreResult({ success: false, message: error instanceof Error ? error.message : 'Invalid backup file.' });
         } finally {
             if (restoreInputRef.current) restoreInputRef.current.value = '';
         }
@@ -203,7 +236,9 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
         setRestoring(true);
         try {
             await restoreBackup(pendingRestore);
-            setImportResult({
+            invalidateClassifierCache();
+            invalidateQueryCache();
+            setRestoreResult({
                 success: true,
                 message: `Backup restored: ${pendingRestore.transactions.length} transactions, ${pendingRestore.categories.length} categories, ${pendingRestore.budgets.length} budgets, ${pendingRestore.savingsGoals.length} goals.`,
             });
@@ -211,31 +246,63 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
             if (onBackupRestored) onBackupRestored(pendingRestore);
             else onTransactionsImported?.();
         } catch (error) {
-            setImportResult({ success: false, message: error instanceof Error ? error.message : 'Restore failed without changing the ledger.' });
+            setRestoreResult({ success: false, message: error instanceof Error ? error.message : 'Restore failed without changing the ledger.' });
         } finally {
             setRestoring(false);
         }
     }
 
     async function handleClearData() {
+        setClearResult(null);
         setClearing(true);
         try {
             await clearAllTransactions();
+            invalidateClassifierCache();
+            invalidateQueryCache();
             setShowClearConfirm(false);
-            setImportResult({ success: true, message: 'All transactions have been removed.' });
+            setClearResult({ success: true, message: 'All transactions have been removed.' });
             onTransactionsImported?.();
         } catch {
-            setImportResult({ success: false, message: 'Error during deletion.' });
+            setClearResult({ success: false, message: 'Error during deletion.' });
         } finally {
             setClearing(false);
         }
+    }
+
+    async function handleConnectBackup() {
+        setBackupResult(null);
+        try {
+            const handle = await connectBackup();
+            if (handle) setBackupResult({ success: true, message: 'Backup file connected.' });
+        } catch (error) {
+            setBackupResult({ success: false, message: error instanceof Error ? error.message : 'Could not connect the backup file.' });
+        }
+    }
+
+    async function handleDisconnectBackup() {
+        setBackupResult(null);
+        try {
+            await disconnectBackup();
+            setBackupResult({ success: true, message: 'Backup file disconnected.' });
+        } catch (error) {
+            setBackupResult({ success: false, message: error instanceof Error ? error.message : 'Could not disconnect the backup file.' });
+        }
+    }
+
+    async function handleBackupPermission() {
+        setBackupResult(null);
+        const granted = await requestPermission();
+        setBackupResult({
+            success: granted,
+            message: granted ? 'Backup access restored.' : 'Backup access was not granted.'
+        });
     }
 
     function handleDrop(e: React.DragEvent) {
         e.preventDefault();
         setDragOver(false);
         const file = e.dataTransfer.files[0];
-        if (file) handleFileSelect(file);
+        if (file && !importing && !pendingImport) void handleFileSelect(file);
     }
 
     function updateGmailSettings(updates: Partial<GmailSyncSettings>) {
@@ -358,7 +425,7 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                     <div className="flex items-center gap-sm text-muted font-mono text-[10px] uppercase tracking-[0.2em] mt-2">
                         <span>CONTROL PANEL</span>
                         <div className="w-8 h-px bg-border-structural"></div>
-                        <span>v1.0.1_STABLE</span>
+                        <span>v1.1.0_STABLE</span>
                     </div>
                 </div>
             </div>
@@ -380,29 +447,32 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                             onDragOver={e => { e.preventDefault(); setDragOver(true); }}
                             onDragLeave={() => setDragOver(false)}
                         >
-                            <label className="flex flex-col items-center justify-center gap-md cursor-pointer py-xl group">
+                            <label className="flex flex-col items-center justify-center gap-md cursor-pointer py-xl group focus-within:outline-2 focus-within:outline-ink">
                                 <input
                                     ref={fileInputRef}
                                     type="file"
-                                    accept=".xlsx"
-                                    className="hidden"
-                                    onChange={e => e.target.files?.[0] && handleFileSelect(e.target.files[0])}
+                                    accept=".xlsx,.csv"
+                                    className="sr-only"
+                                    aria-label="Import Excel or CSV file"
+                                    disabled={importing}
+                                    onChange={event => {
+                                        const file = event.target.files?.[0];
+                                        event.target.value = '';
+                                        if (file) void handleFileSelect(file);
+                                    }}
                                 />
                                 <div className="w-12 h-12 flex items-center justify-center bg-concrete group-hover:bg-accent-signal group-hover:text-white transition-all">
                                     <Upload size={20} />
                                 </div>
                                 <div className="text-center">
-                                    <p className="font-mono text-xs font-bold uppercase tracking-wider">IMPORT XLS (CARD)</p>
+                                    <p className="font-mono text-xs font-bold uppercase tracking-wider">IMPORT EXCEL OR CSV</p>
+                                    <p className="text-xs text-muted">.xlsx and .csv, including SpendWise exports</p>
                                     <p className="font-mono text-[9px] text-muted mt-2 uppercase tracking-[0.1em]">
                                         {importing ? 'STATUS: PROCESSING...' : 'STATUS: READY_FOR_INPUT'}
                                     </p>
                                 </div>
                             </label>
-                            {importResult && (
-                                <div className={`mt-lg p-md font-mono text-[10px] border-l-4 ${importResult.success ? 'border-success bg-success/5 text-success' : 'border-danger bg-danger/5 text-danger'}`}>
-                                    {importResult.message.toUpperCase()}
-                                </div>
-                            )}
+                            <ActionFeedback label="Import feedback" result={importResult} pending={importing ? 'Processing import…' : undefined} />
                         </div>
                     </div>
 
@@ -524,11 +594,7 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                 </button>
                             </div>
                             
-                            {gmailResult && (
-                                <div className={`p-md font-mono text-[10px] border-l-4 ${gmailResult.success ? 'border-success bg-success/5 text-success' : 'border-danger bg-danger/5 text-danger'}`}>
-                                    {gmailResult.message.toUpperCase()}
-                                </div>
-                            )}
+                            <ActionFeedback label="Gmail feedback" result={gmailResult} pending={gmailSyncing || gmailCleaning ? 'Processing Gmail request…' : undefined} />
                         </div>
                     </div>
                 </div>
@@ -597,6 +663,8 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                 </div>
                                 <Download size={14} className="opacity-0 group-hover:opacity-100" />
                             </button>
+                            <ActionFeedback label="Export feedback" result={exportResult} pending={exporting ? 'Preparing download…' : undefined} />
+                            <ActionFeedback label="Restore feedback" result={restoreResult} pending={restoring ? 'Restoring backup…' : undefined} />
                         </div>
                     </div>
 
@@ -622,17 +690,16 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                 </div>
                             </div>
 
-                            {backupError && (
-                                <div className="p-sm bg-danger/5 border-l-2 border-danger font-mono text-[9px] text-danger uppercase">
-                                    {backupError}
-                                </div>
-                            )}
+                            <ActionFeedback
+                                label="Automatic backup feedback"
+                                result={backupError ? { success: false, message: backupError } : backupResult}
+                            />
 
                             <div className="grid gap-sm">
                                 {!fileHandle ? (
                                     <button
                                         className="btn btn-primary w-full text-[10px] font-bold uppercase tracking-widest"
-                                        onClick={connectBackup}
+                                        onClick={handleConnectBackup}
                                     >
                                         <Database size={14} />
                                         SET UP BACKUP FILE
@@ -642,7 +709,7 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                         {permissionStatus !== 'granted' && (
                                             <button
                                                 className="btn btn-primary w-full text-[10px] font-bold uppercase tracking-widest bg-warning hover:bg-warning/80 border-none"
-                                                onClick={requestPermission}
+                                                onClick={handleBackupPermission}
                                             >
                                                 <Shield size={14} />
                                                 RESTORE ACCESS PERMISSION
@@ -651,14 +718,14 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                         <div className="grid grid-cols-2 gap-sm">
                                             <button
                                                 className="btn btn-secondary text-[10px]"
-                                                onClick={connectBackup}
+                                                onClick={handleConnectBackup}
                                             >
                                                 <RefreshCcw size={14} />
                                                 CHANGE FILE
                                             </button>
                                             <button
                                                 className="btn btn-ghost text-[10px] border-danger/30 text-danger hover:bg-danger/10"
-                                                onClick={disconnectBackup}
+                                                onClick={handleDisconnectBackup}
                                             >
                                                 <Link2Off size={14} />
                                                 DISCONNECT FILE
@@ -749,17 +816,19 @@ export const Settings = memo(function Settings({ onTransactionsImported, onBacku
                                     <Shield size={14} className="opacity-0 group-hover:opacity-100" />
                                 </button>
                             )}
+                            <ActionFeedback label="Clear transactions feedback" result={clearResult} pending={clearing ? 'Removing transactions…' : undefined} />
                         </div>
                     </div>
                 </div>
             </div>
 
             {/* Import Preview Modal */}
-            {preview && (
+            {pendingImport && (
                 <ImportPreviewModal
-                    preview={preview}
+                    preview={pendingImport.preview}
+                    existingTransactions={pendingImport.existingTransactions}
                     onConfirm={handleConfirmImport}
-                    onCancel={() => { setPreview(null); setPendingFile(null); }}
+                    onCancel={() => setPendingImport(null)}
                     importing={importing}
                 />
             )}

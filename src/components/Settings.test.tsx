@@ -30,6 +30,7 @@ vi.mock('../services/gmailSync', () => ({
 }));
 
 vi.mock('../db/database', () => ({
+    db: { name: 'mock-ledger', transactions: { bulkGet: vi.fn().mockResolvedValue([]) } },
     getTransactions: vi.fn().mockResolvedValue([]),
     getCategories: vi.fn().mockResolvedValue([]),
     getBudgets: vi.fn().mockResolvedValue([]),
@@ -40,6 +41,11 @@ vi.mock('../db/database', () => ({
     getFileHandle: vi.fn().mockResolvedValue(null),
     saveFileHandle: vi.fn().mockResolvedValue(undefined),
     deleteFileHandle: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../services/backup', async importOriginal => ({
+    ...await importOriginal<typeof import('../services/backup')>(),
+    createBackupSnapshot: vi.fn().mockResolvedValue({ version: '2.0', transactions: [] })
 }));
 
 describe('Settings Component', () => {
@@ -56,7 +62,7 @@ describe('Settings Component', () => {
 
         // Check for technical version tag (sub-header)
         expect(screen.getByText('CONTROL PANEL')).toBeInTheDocument();
-        expect(screen.getByText('v1.0.1_STABLE')).toBeInTheDocument();
+        expect(screen.getByText('v1.1.0_STABLE')).toBeInTheDocument();
 
         // Check sections
         expect(screen.getByText('DATA IMPORT')).toBeInTheDocument();
@@ -88,9 +94,8 @@ describe('Settings Component', () => {
         const requestPermission = vi.fn();
         const createObjectUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
         const revokeObjectUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
 
-        const { container } = render(<Settings backupController={{
+        render(<Settings backupController={{
             fileHandle: null,
             permissionStatus: 'prompt',
             loading: false,
@@ -117,14 +122,18 @@ describe('Settings Component', () => {
         await waitFor(() => expect(importer.exportToCSV).toHaveBeenCalled());
         fireEvent.click(screen.getByText('SYSTEM BACKUP JSON'));
         await waitFor(() => expect(createObjectUrl).toHaveBeenCalled());
+        expect(screen.getByRole('status', { name: 'Export feedback' })).toHaveTextContent('JSON backup downloaded');
 
         fireEvent.click(screen.getByText('SET UP BACKUP FILE'));
         expect(connectBackup).toHaveBeenCalled();
 
-        const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
-        const file = new File(['sheet'], 'transactions.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        const fileInput = screen.getByLabelText('Import Excel or CSV file');
+        expect(fileInput).toHaveAttribute('accept', '.xlsx,.csv');
+        const file = new File(['Date,Description,Amount'], 'spendwise_export.csv', { type: 'text/csv' });
         fireEvent.change(fileInput, { target: { files: [file] } });
-        await waitFor(() => expect(importer.previewCardExcel).toHaveBeenCalledWith(file));
+        expect(await screen.findByRole('dialog', { name: 'Import Preview' })).toBeInTheDocument();
+        expect(importer.previewCardExcel).toHaveBeenCalledWith(file);
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
         fireEvent.click(screen.getByText('CLEAR ALL TRANSACTIONS'));
         fireEvent.click(screen.getByText('CONFIRM DESTRUCTION'));
@@ -132,7 +141,6 @@ describe('Settings Component', () => {
 
         createObjectUrl.mockRestore();
         revokeObjectUrl.mockRestore();
-        confirm.mockRestore();
     });
 
     it('notifies the app after an update-only import so automatic backup can run', async () => {

@@ -1,19 +1,18 @@
+import '../services/chartConfig';
 import { useState, useEffect, useMemo, useCallback, useRef, memo } from 'react';
-import { generateReportData } from '../services/analytics';
-import { getCategories } from '../db/database';
-import type { ReportData, Category } from '../types';
+import { getReportsBundle } from '../services/analytics';
+import { formatCurrency, formatSignedAmount } from '../utils/money';
+import { TrendDataTable, useChartColors } from './Dashboard';
 import { Doughnut, Bar } from 'react-chartjs-2';
-import { Chart as ChartJS, BarElement, CategoryScale, LinearScale, Tooltip, Legend } from 'chart.js';
+import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend, type ChartOptions } from 'chart.js';
 import { startOfMonth, endOfMonth, subMonths, format } from 'date-fns';
 import { enUS } from 'date-fns/locale';
 import { Download, TrendingUp, TrendingDown, DollarSign } from 'lucide-react';
 
-ChartJS.register(BarElement, CategoryScale, LinearScale, Tooltip, Legend);
-ChartJS.defaults.animation = false;
+ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
 
-export const Reports = memo(function Reports() {
-    const [reportData, setReportData] = useState<ReportData | null>(null);
-    const [categories, setCategories] = useState<Category[]>([]);
+export const Reports = memo(function Reports({ refreshKey = 0 }: { refreshKey?: number }) {
+    const [reportData, setReportData] = useState<Awaited<ReturnType<typeof getReportsBundle>> | null>(null);
     const [loading, setLoading] = useState(true);
     const [dateRange, setDateRange] = useState<'month' | '3months' | 'year'>('month');
     const [generating, setGenerating] = useState(false);
@@ -40,15 +39,8 @@ export const Reports = memo(function Reports() {
                     break;
             }
 
-            const [report, cats] = await Promise.all([
-                generateReportData(startDate, endOfMonth(now)),
-                getCategories()
-            ]);
-
-            if (requestId !== requestSequence.current) return;
-
-            setReportData(report);
-            setCategories(cats);
+            const report = await getReportsBundle(startDate, endOfMonth(now));
+            if (requestId === requestSequence.current) setReportData(report);
         } catch (error) {
             if (requestId !== requestSequence.current) return;
             console.error('Error loading report:', error);
@@ -60,7 +52,7 @@ export const Reports = memo(function Reports() {
 
     useEffect(() => {
         loadReport();
-    }, [loadReport]);
+    }, [loadReport, refreshKey]);
 
     const generatePDF = useCallback(async () => {
         if (!reportData) return;
@@ -95,62 +87,76 @@ export const Reports = memo(function Reports() {
 
             pdf.setFontSize(12);
             pdf.setTextColor(60, 60, 60);
-            pdf.text(`Total Income: €${reportData.totalIncome.toFixed(2)}`, margin, y);
+            pdf.text(`Total Income: ${formatCurrency(reportData.totalIncome)}`, margin, y);
             y += 8;
-            pdf.text(`Total Expenses: €${reportData.totalExpenses.toFixed(2)}`, margin, y);
+            pdf.text(`Total Expenses: ${formatCurrency(reportData.totalExpenses)}`, margin, y);
             y += 8;
-            pdf.text(`Budget: €${reportData.netChange.toFixed(2)}`, margin, y);
+            pdf.text(`Net Cash Flow: ${formatCurrency(reportData.netChange)}`, margin, y);
             y += 20;
 
-            // Category breakdown
-            pdf.setFontSize(16);
-            pdf.setTextColor(30, 30, 30);
-            pdf.text('Expenses by Category', margin, y);
-            y += 10;
+            const right = pdf.internal.pageSize.getWidth() - margin;
+            const bottom = pdf.internal.pageSize.getHeight() - 25;
+            const lineHeight = 5;
 
-            pdf.setFontSize(10);
-            pdf.setTextColor(60, 60, 60);
-
-            for (const item of reportData.categoryBreakdown.slice(0, 10)) {
-                pdf.text(
-                    `${item.category.name}: €${item.amount.toFixed(2)} (${item.percentage.toFixed(1)}%)`,
-                    margin, y
-                );
-                y += 7;
-
-                if (y > 270) {
+            function drawTable(title: string, textHeading: string) {
+                if (y + 22 > bottom) {
                     pdf.addPage();
                     y = margin;
                 }
+                pdf.setFontSize(16);
+                pdf.setTextColor(30, 30, 30);
+                pdf.text(title, margin, y);
+                y += 8;
+                pdf.setFontSize(10);
+                pdf.text(textHeading, margin, y);
+                pdf.text('Amount', right, y, { align: 'right' });
+                pdf.line(margin, y + 2, right, y + 2);
+                y += 8;
             }
 
-            // Top expenses
-            y += 10;
-            pdf.setFontSize(16);
-            pdf.setTextColor(30, 30, 30);
-            pdf.text('Top 10 Expenses', margin, y);
-            y += 10;
-
-            pdf.setFontSize(10);
-            pdf.setTextColor(60, 60, 60);
-
-            for (const tx of reportData.topExpenses.slice(0, 10)) {
-                pdf.text(
-                    `${format(new Date(tx.date), 'dd/MM/yyyy')} - ${tx.description.substring(0, 30)}: €${Math.abs(tx.amount).toFixed(2)}`,
-                    margin, y
-                );
-                y += 7;
-
-                if (y > 270) {
-                    pdf.addPage();
-                    y = margin;
+            function drawRow(text: string, amount: string, repeatHeader: () => void) {
+                const lines: string[] = pdf.splitTextToSize(text, right - margin - 42);
+                for (const [index, line] of lines.entries()) {
+                    if (y + lineHeight > bottom) {
+                        pdf.addPage();
+                        y = margin;
+                        repeatHeader();
+                    }
+                    pdf.text(line, margin, y);
+                    if (index === 0) pdf.text(amount, right, y, { align: 'right' });
+                    y += lineHeight;
                 }
+                y += 2;
+            }
+
+            const categoryHeader = () => drawTable('Expenses by Category', 'Category');
+            categoryHeader();
+            for (const item of reportData.categoryBreakdown.slice(0, 10)) {
+                drawRow(
+                    `${item.category.name} (${item.percentage.toFixed(1)}%)`,
+                    formatCurrency(item.amount),
+                    categoryHeader
+                );
+            }
+
+            y += 10;
+            const expensesHeader = () => drawTable('Top 10 Expenses', 'Date / Description');
+            expensesHeader();
+            for (const transaction of reportData.topExpenses.slice(0, 10)) {
+                drawRow(
+                    `${format(new Date(transaction.date), 'dd/MM/yyyy')}  ${transaction.description}`,
+                    formatCurrency(Math.abs(transaction.amount), /^[A-Z]{3}$/i.test(transaction.currency) ? transaction.currency : undefined),
+                    expensesHeader
+                );
             }
 
             // Footer
             pdf.setFontSize(8);
             pdf.setTextColor(150, 150, 150);
-            pdf.text(`Generated on ${format(new Date(), 'dd/MM/yyyy HH:mm')}`, margin, 290);
+            for (let page = 1; page <= pdf.getNumberOfPages(); page++) {
+                pdf.setPage(page);
+                pdf.text(`Generated on ${format(new Date(), 'dd/MM/yyyy HH:mm')}`, margin, bottom + 15);
+            }
 
             // Save
             pdf.save(`spendwise_report_${format(new Date(), 'yyyy-MM-dd')}.pdf`);
@@ -162,8 +168,8 @@ export const Reports = memo(function Reports() {
     }, [reportData]);
 
     const categoryMap = useMemo(
-        () => new Map(categories.map(c => [c.id!, c])),
-        [categories]
+        () => new Map(reportData?.categoryBreakdown.map(({ category }) => [category.id, category])),
+        [reportData]
     );
 
     const doughnutData = useMemo(() => ({
@@ -186,62 +192,34 @@ export const Reports = memo(function Reports() {
         }]
     }), [reportData]);
 
-    const barOptions = useMemo(() => ({
+    const { ticks, grid } = useChartColors();
+    const barOptions = useMemo<ChartOptions<'bar'>>(() => ({
         responsive: true,
         maintainAspectRatio: false,
         animation: false,
         plugins: {
-            legend: { display: false }
+            legend: { display: false },
+            tooltip: { callbacks: { label: item => `${item.dataset.label}: ${formatCurrency(item.parsed.y ?? 0)}` } }
         },
         scales: {
-            x: {
-                grid: { color: 'rgba(255,255,255,0.05)' },
-                ticks: { color: '#a0a0b0' }
-            },
-            y: {
-                grid: { color: 'rgba(255,255,255,0.05)' },
-                ticks: {
-                    color: '#a0a0b0',
-                    callback: (value: number) => `€${value}`
-                }
-            }
+            x: { grid: { display: false }, ticks: { color: ticks } },
+            y: { grid: { color: grid }, ticks: { color: ticks, callback: value => formatCurrency(Number(value)) } }
         }
-    }), []);
+    }), [ticks, grid]);
 
-    const doughnutOptions = useMemo(() => ({
+    const doughnutOptions = useMemo<ChartOptions<'doughnut'>>(() => ({
         responsive: true,
         maintainAspectRatio: false,
         animation: false,
-        plugins: { legend: { display: false } }
+        plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: { label: item => `${item.label}: ${formatCurrency(item.parsed)}` } }
+        }
     }), []);
 
     const handleDateRangeChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
         setDateRange(e.target.value as typeof dateRange);
     }, []);
-
-    if (loading) {
-        return (
-            <div className="flex justify-center p-xl">
-                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-ink"></div>
-            </div>
-        );
-    }
-
-    if (loadError) {
-        return <div role="alert" className="card text-danger">{loadError} <button className="btn btn-secondary" onClick={loadReport}>Retry</button></div>;
-    }
-
-    if (!reportData) {
-        return (
-                <div className="flex flex-col items-center justify-center p-xl border border-dashed border-border text-center bg-paper structural-border">
-                    <TrendingUp size={32} className="text-muted mb-md text-muted" />
-                    <h3 className="text-sm font-mono uppercase text-muted mb-xs">NO_ANALYTICS_DATA</h3>
-                    <p className="text-muted text-sm max-w-[20rem] mb-md">
-                        Add your first transactions to generate reports.
-                    </p>
-                </div>
-            );
-    }
 
     return (
         <div className="space-y-lg">
@@ -268,7 +246,7 @@ export const Reports = memo(function Reports() {
                     <button
                         className="btn btn-primary flex items-center gap-xs text-xs uppercase tracking-wider"
                         onClick={generatePDF}
-                        disabled={generating}
+                        disabled={generating || loading || !!loadError || !reportData}
                     >
                         <Download size={14} />
                         {generating ? 'Generating...' : 'Export PDF'}
@@ -276,6 +254,13 @@ export const Reports = memo(function Reports() {
                 </div>
             </div>
 
+            <div role="status">{loading && (reportData ? 'Updating report…' : 'Loading report…')}</div>
+            {loadError && <div role="alert" className="card text-danger">{loadError} <button className="btn btn-secondary" onClick={loadReport}>Retry</button></div>}
+            {reportData && (
+                <div className="space-y-lg" aria-busy={loading}>
+                    <p className="text-sm text-muted">
+                        {format(reportData.dateRange.from, 'd MMM yyyy')} – {format(reportData.dateRange.to, 'd MMM yyyy')}
+                    </p>
             {/* Financial Summary */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-md">
                 <div className="bg-paper structural-border p-md">
@@ -284,7 +269,7 @@ export const Reports = memo(function Reports() {
                         INCOME
                     </div>
                     <div className="text-2xl font-mono font-bold tracking-tight text-success">
-                        €{reportData.totalIncome.toFixed(2)}
+                        {formatCurrency(reportData.totalIncome)}
                     </div>
                 </div>
 
@@ -294,7 +279,7 @@ export const Reports = memo(function Reports() {
                         EXPENSES
                     </div>
                     <div className="text-2xl font-mono font-bold tracking-tight text-danger">
-                        €{reportData.totalExpenses.toFixed(2)}
+                        {formatCurrency(reportData.totalExpenses)}
                     </div>
                 </div>
 
@@ -304,7 +289,7 @@ export const Reports = memo(function Reports() {
                         NET
                     </div>
                     <div className={`text-2xl font-mono font-bold tracking-tight ${reportData.netChange >= 0 ? 'text-success' : 'text-danger'}`}>
-                        {reportData.netChange >= 0 ? '+' : ''}€{reportData.netChange.toFixed(2)}
+                        {formatSignedAmount(reportData.netChange)}
                     </div>
                 </div>
             </div>
@@ -317,7 +302,7 @@ export const Reports = memo(function Reports() {
                         <Doughnut
                             aria-label="Report expenses by category"
                             data={doughnutData}
-                            options={doughnutOptions as never}
+                            options={doughnutOptions}
                         />
                     </div>
                 </div>
@@ -325,8 +310,9 @@ export const Reports = memo(function Reports() {
                 <div className="bg-paper structural-border p-md">
                     <h3 className="text-xs font-mono uppercase text-muted mb-md tracking-wider">MONTHLY TREND</h3>
                     <div className="h-[280px] w-full">
-                        <Bar aria-label="Report monthly trend" data={barData} options={barOptions as never} />
+                        <Bar aria-label="Report monthly trend" data={barData} options={barOptions} />
                     </div>
+                    <TrendDataTable points={reportData.monthlyTrend} />
                 </div>
             </div>
 
@@ -355,7 +341,7 @@ export const Reports = memo(function Reports() {
                                         </div>
                                     </td>
                                     <td className="text-right p-sm font-mono text-sm font-bold">
-                                        €{item.amount.toFixed(2)}
+                                        {formatCurrency(item.amount)}
                                     </td>
                                     <td className="text-right p-sm font-mono text-sm text-muted">
                                         {item.percentage.toFixed(1)}%
@@ -390,13 +376,15 @@ export const Reports = memo(function Reports() {
                                     </div>
                                 </div>
                                 <div className="font-mono text-sm font-bold text-danger">
-                                    -€{Math.abs(t.amount).toFixed(2)}
+                                    {formatCurrency(t.amount, /^[A-Z]{3}$/i.test(t.currency) ? t.currency : undefined)}
                                 </div>
                             </div>
                         );
                     })}
                 </div>
             </div>
+                </div>
+            )}
         </div>
     );
 });

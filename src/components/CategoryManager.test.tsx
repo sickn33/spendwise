@@ -1,7 +1,10 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CategoryManager } from './CategoryManager';
 import * as db from '../db/database';
+import { invalidateClassifierCache } from '../services/classifier';
+
+vi.mock('../services/classifier', () => ({ invalidateClassifierCache: vi.fn() }));
 
 // Mock dependencies
 vi.mock('../db/database', () => ({
@@ -61,16 +64,37 @@ describe('CategoryManager Component', () => {
         fireEvent.change(screen.getByPlaceholderText('E.g. BOOKSTORE, STREAMING, MARKET'), { target: { value: 'streaming, music' } });
         fireEvent.click(screen.getByText('IS INCOME CATEGORY'));
         fireEvent.click(screen.getByText('SAVE CATEGORY'));
-        await waitFor(() => expect(db.addCategory).toHaveBeenCalled());
+        await waitFor(() => expect(invalidateClassifierCache).toHaveBeenCalledTimes(1));
+        expect(db.addCategory).toHaveBeenCalledWith(expect.objectContaining({ keywords: ['streaming', 'music'] }));
 
         const customRow = screen.getByText('Custom').closest('.group') as HTMLElement;
         fireEvent.click(customRow.querySelector('button[title="Edit"]') as HTMLButtonElement);
         fireEvent.change(screen.getByPlaceholderText('CATEGORY NAME'), { target: { value: 'Updated custom' } });
         fireEvent.click(screen.getByText('SAVE CATEGORY'));
-        await waitFor(() => expect(db.updateCategory).toHaveBeenCalled());
+        await waitFor(() => expect(invalidateClassifierCache).toHaveBeenCalledTimes(2));
+        expect(db.updateCategory).toHaveBeenCalledWith(3, expect.objectContaining({ name: 'Updated custom' }));
 
-        fireEvent.click(customRow.querySelector('button[title="Delete"]') as HTMLButtonElement);
-        fireEvent.click(screen.getByTitle('Confirm'));
-        await waitFor(() => expect(db.deleteCategory).toHaveBeenCalledWith(3));
+        fireEvent.click(await screen.findByRole('button', { name: 'Delete Custom' }));
+        const dialog = screen.getByRole('dialog', { name: 'Delete category?' });
+        expect(within(dialog).getByText(/Custom/)).toBeInTheDocument();
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+        expect(db.deleteCategory).not.toHaveBeenCalled();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Delete Custom' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Delete category', exact: true }));
+        await waitFor(() => expect(invalidateClassifierCache).toHaveBeenCalledTimes(3));
+        expect(db.deleteCategory).toHaveBeenCalledWith(3);
+    });
+
+    it('shows referenced-category deletion errors outside the editor', async () => {
+        vi.mocked(db.deleteCategory).mockRejectedValueOnce(new Error('Cannot delete a category that is still in use'));
+        render(<CategoryManager />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Delete Custom' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Delete category', exact: true }));
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('Custom: Cannot delete a category that is still in use');
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(screen.getByText('Custom')).toBeInTheDocument();
+        expect(invalidateClassifierCache).not.toHaveBeenCalled();
     });
 });
