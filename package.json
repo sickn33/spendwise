@@ -29,7 +29,7 @@
     "check:all": "npm run check && npm run typecheck:e2e && npm run test:e2e:ci"
   },
   "dependencies": {
-    "chart.js": "^4.5.1",
+    "chart.js": "^4.6.1",
     "date-fns": "^4.1.0",
     "dexie": "^4.2.1",
     "jspdf": "^4.0.0",
